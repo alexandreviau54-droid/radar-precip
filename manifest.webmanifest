@@ -1,7 +1,7 @@
 {
-  "name": "Radar des precipitations",
+  "name": "Radar des précipitations",
   "short_name": "Radar",
-  "description": "Cartographie des precipitations en direct",
+  "description": "Cartographie des précipitations en direct",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

@@ -41,7 +41,7 @@
      C est un degrade continu, pas une echelle a paliers. */
   var RV_GRAD = 'linear-gradient(to right,#004a70,#0077aa,#00a3e0,#88ddee,' +
                 '#ded097,#8b826d,#ffee00,#ffaa00,#ff4400,#d91b00)';
-  var RV_TICKS = ['faible', 'modere', 'fort'];
+  var RV_TICKS = ['faible', 'modéré', 'fort'];
 
   /* ------------------------------------------------------------------
      Etat
@@ -50,12 +50,13 @@
   var playing = true, timer = null, pending = -1, pendingSince = 0;
   var opa = 0.8, aeroOn = true, busy = false, refreshTimer = null;
   var meMarker = null, meCircle = null, aeroLayer = null, scrubbing = false;
+  var metOn = false, metars = {}, metAt = 0, metMarqueurs = {};
 
   var el = {};
   ['hud-source', 'hud-age', 'hud-local', 'hud-zulu', 'hud-rel', 'scrub',
    'scale-start', 'scale-mid', 'scale-end', 'btn-play', 'ico-play',
    'ico-pause', 'opacity', 'credit', 'legend', 'legend-body', 'legend-title',
-   'btn-legend', 'btn-aero', 'btn-locate', 'btn-refresh', 'legend-close',
+   'btn-legend', 'btn-aero', 'btn-met', 'btn-locate', 'btn-refresh', 'legend-close',
    'toast'].forEach(function (id) {
     el[id.replace(/-(\w)/g, function (m, c) { return c.toUpperCase(); })] =
       document.getElementById(id);
@@ -89,7 +90,7 @@
     canada: {
       short:  'Canada 1 km',
       credit: 'Radar : Environnement et Changement climatique Canada (GeoMet), ' +
-              'composite nord-americain 1 km, pluie et neige. ' +
+              'composite nord-américain 1 km, pluie et neige. ' +
               'Fond de carte : Esri World Dark Gray.',
       load:   loadCanada,
       build:  buildCanada,
@@ -97,7 +98,7 @@
     },
     monde: {
       short:  'Monde',
-      credit: 'Radar : RainViewer, mosaique mondiale. ' +
+      credit: 'Radar : RainViewer, mosaïque mondiale. ' +
               'Fond de carte : Esri World Dark Gray.',
       load:   loadMonde,
       build:  buildMonde,
@@ -204,24 +205,37 @@
     return '<div class="lg-ticks">' +
       list.map(function (t) { return '<span>' + t + '</span>'; }).join('') + '</div>';
   }
+  function legendeMetar() {
+    if (!metOn) return '';
+    var C = window.METAR.CATS;
+    var l = ['VFR', 'MVFR', 'IFR', 'LIFR'].map(function (k) {
+      return '<div class="lg-cat"><i style="background:' + C[k].couleur + '"></i>' +
+             C[k].mot + ' <span>' + k + '</span></div>';
+    }).join('');
+    return '<div class="lg-sub">Aérodromes (METAR)</div>' + l +
+      '<p class="lg-note">Couleur selon le plafond et la visibilité. Toucher un ' +
+      'aérodrome pour l\'observation complète. Source : NOAA, relayée par ' +
+      'metar.vatsim.net. Les petits aérodromes ne publient pas tous.</p>';
+  }
+
   function legendCanada() {
-    el.legendTitle.textContent = 'Taux de precipitation';
+    el.legendTitle.textContent = 'Taux de précipitation';
     el.legendBody.innerHTML =
       '<div class="lg-sub">Pluie</div>' + ramp(EC_COLORS) + ticks(EC_RAIN_TICKS) +
       '<div class="lg-sub">Neige</div>' + ramp(EC_COLORS) + ticks(EC_SNOW_TICKS) +
-      '<p class="lg-note">Echelle officielle d Environnement Canada. Les deux ' +
-      'couches sont affichees ensemble : la couleur se lit sur la pluie au sud, ' +
-      'sur la neige quand il gele.</p>';
+      '<p class="lg-note">Échelle officielle d\'Environnement Canada. Les deux ' +
+      'couches sont affichées ensemble : la couleur se lit sur la pluie au sud, ' +
+      'sur la neige quand il gèle.</p>' + legendeMetar();
   }
   function legendMonde() {
-    el.legendTitle.textContent = 'Intensite';
+    el.legendTitle.textContent = 'Intensité';
     el.legendBody.innerHTML =
       '<div class="lg-grad" style="background:' + RV_GRAD + '"></div>' +
       ticks(RV_TICKS) +
-      '<p class="lg-note">Echelle continue de RainViewer. Le service ne publie ' +
-      'pas les seuils chiffres : la lecture est comparative, pas quantitative. ' +
+      '<p class="lg-note">Échelle continue de RainViewer. Le service ne publie ' +
+      'pas les seuils chiffrés : la lecture est comparative, pas quantitative. ' +
       'Elle ne distingue pas non plus la pluie de la neige. Pour des chiffres, ' +
-      'passer a la source Canada 1 km.</p>';
+      'passer à la source Canada 1 km.</p>' + legendeMetar();
   }
 
   /* ------------------------------------------------------------------
@@ -266,24 +280,85 @@
   /* ------------------------------------------------------------------
      Aerodromes
      ------------------------------------------------------------------ */
+  function aeroIcone(a) {
+    var m = metOn ? metars[a.c] : null;
+    var cat = m ? (window.METAR.CATS[m.cat] || window.METAR.CATS.NA) : null;
+    var pastille = cat
+      ? '<div class="aero-dot is-met" style="background:' + cat.couleur + '"></div>'
+      : '<div class="aero-dot"></div>';
+    var sous = '';
+    if (m && typeof m.temp === 'number' && !isNaN(m.temp)) {
+      sous = '<span class="aero-t">' + m.temp + '</span>';
+    }
+    return L.divIcon({
+      className: 'aero',
+      html: pastille + '<div class="aero-lbl">' + a.c + sous + '</div>',
+      iconSize: [9, 9]
+    });
+  }
+
   function buildAero() {
     if (typeof AERODROMES === 'undefined') return;
     aeroLayer = L.layerGroup([], { pane: 'markerPane' });
     AERODROMES.forEach(function (a) {
       var m = L.marker([a.y, a.x], {
-        icon: L.divIcon({
-          className: 'aero',
-          html: '<div class="aero-dot"></div><div class="aero-lbl">' + a.c + '</div>',
-          iconSize: [7, 7]
-        }),
-        interactive: true,
-        keyboard: false
+        icon: aeroIcone(a), interactive: true, keyboard: false
       });
-      m.bindTooltip(a.c + ' - ' + a.n, { direction: 'top', offset: [0, -6] });
+      m.bindPopup(function () {
+        return window.METAR.fiche(a.c, a.n, metOn ? metars[a.c] : null);
+      }, { maxWidth: Math.min(300, window.innerWidth - 56), minWidth: 210,
+         className: 'mt-pop', autoPanPadding: [14, 80] });
+      metMarqueurs[a.c] = m;
       aeroLayer.addLayer(m);
     });
     if (aeroOn) { aeroLayer.addTo(map); refreshAeroLabels(); }
     el.btnAero.classList.toggle('is-on', aeroOn);
+  }
+
+  /* Redessine les pastilles quand les observations changent. */
+  function repeindreAero() {
+    if (typeof AERODROMES === 'undefined') return;
+    AERODROMES.forEach(function (a) {
+      var m = metMarqueurs[a.c];
+      if (m) m.setIcon(aeroIcone(a));
+    });
+    refreshAeroLabels();
+  }
+
+  /* ------------------------------------------------------------------
+     METAR - observations d aerodrome
+     ------------------------------------------------------------------ */
+  function chargerMetars(silencieux) {
+    if (!metOn || typeof AERODROMES === 'undefined' || !window.METAR) return;
+    var codes = AERODROMES.map(function (a) { return a.c; });
+    el.btnMet.classList.add('is-busy');
+    window.METAR.charger(codes).then(function (par) {
+      metars = par;
+      metAt = Date.now();
+      repeindreAero();
+      if (!silencieux) {
+        toast(Object.keys(par).length + ' observations sur ' + codes.length + ' aérodromes');
+      }
+    }).catch(function () {
+      if (!silencieux) toast('Observations METAR indisponibles');
+    }).then(function () {
+      el.btnMet.classList.remove('is-busy');
+    });
+  }
+
+  function basculerMet() {
+    metOn = !metOn;
+    remember('met', metOn);
+    el.btnMet.classList.toggle('is-on', metOn);
+    if (metOn && !aeroOn) {          /* les observations ont besoin des reperes */
+      aeroOn = true;
+      remember('aero', true);
+      el.btnAero.classList.add('is-on');
+      if (aeroLayer) aeroLayer.addTo(map);
+    }
+    if (metOn) chargerMetars(false);
+    else repeindreAero();
+    SOURCES[srcId].legend();
   }
   function refreshAeroLabels() {
     var show = map.getZoom() >= 7;
@@ -389,16 +464,16 @@
     el.hudZulu.textContent  = fmtZulu(f.t);
 
     var d = lastObs ? minutesFrom(f.t, lastObs) : 0;
-    el.hudRel.textContent = d === 0 ? 'derniere image'
-                          : (d > 0 ? '+' + d + ' min (prevision)' : d + ' min');
+    el.hudRel.textContent = d === 0 ? 'dernière image'
+                          : (d > 0 ? '+' + d + ' min (prévision)' : d + ' min');
 
     if (lastObs) {
       var age = Math.round((Date.now() - lastObs.getTime()) / 60000);
       var cls = 'hud-age', txt;
-      if (age <= 1)       txt = 'a jour';
+      if (age <= 1)       txt = 'à jour';
       else if (age <= 15) txt = 'il y a ' + age + ' min';
       else if (age <= 45) { txt = 'retard ' + age + ' min'; cls += ' is-old'; }
-      else                { txt = 'donnees de ' + age + ' min'; cls += ' is-dead'; }
+      else                { txt = 'données de ' + age + ' min'; cls += ' is-dead'; }
       el.hudAge.className = cls;
       el.hudAge.textContent = txt;
     }
@@ -462,10 +537,10 @@
       cur = -1;
       render(frames.length - 1);
       lastFetchOk = Date.now();
-      if (!silent) toast(SOURCES[srcId].short + ' - ' + frames.length + ' images chargees');
+      if (!silent) toast(SOURCES[srcId].short + ' - ' + frames.length + ' images chargées');
       setPlaying(playing);
     }).catch(function (e) {
-      toast('Source indisponible : ' + (e && e.message ? e.message : 'erreur reseau'));
+      toast('Source indisponible : ' + (e && e.message ? e.message : 'erreur réseau'));
       if (!frames.length && next !== 'monde') { busy = false; el.btnRefresh.classList.remove('is-busy'); load('monde'); return; }
     }).then(function () {
       busy = false;
@@ -495,7 +570,7 @@
       map.setView(ll, Math.max(map.getZoom(), 9));
     }, function () {
       el.btnLocate.classList.remove('is-busy');
-      toast('Position refusee ou indisponible');
+      toast('Position refusée ou indisponible');
     }, { enableHighAccuracy: false, timeout: 9000, maximumAge: 120000 });
   }
 
@@ -567,8 +642,12 @@
     });
     window.addEventListener('orientationchange', function () { setTimeout(measureDock, 300); });
 
+    el.btnMet.addEventListener('click', basculerMet);
     el.btnLocate.addEventListener('click', locate);
-    el.btnRefresh.addEventListener('click', function () { load(srcId); });
+    el.btnRefresh.addEventListener('click', function () {
+      load(srcId);
+      if (metOn) chargerMetars(true);
+    });
 
     document.addEventListener('keydown', function (e) {
       if (e.key === ' ') { e.preventDefault(); setPlaying(!playing); }
@@ -580,11 +659,15 @@
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - lastFetchOk > 3 * 60 * 1000) load(srcId, true);
+      if (metOn && Date.now() - metAt > 8 * 60 * 1000) chargerMetars(true);
       paintHud();
     });
 
     refreshTimer = setInterval(function () {
-      if (document.visibilityState === 'visible') load(srcId, true);
+      if (document.visibilityState === 'visible') {
+        load(srcId, true);
+        if (metOn) chargerMetars(true);
+      }
       paintHud();
     }, REFRESH);
 
@@ -599,7 +682,9 @@
     if (!SOURCES[srcId]) srcId = 'canada';
     opa    = recall('opa', 0.8);
     aeroOn = recall('aero', true);
+    metOn  = recall('met', false);
     el.opacity.value = Math.round(opa * 100);
+    el.btnMet.classList.toggle('is-on', metOn);
 
     buildMap();
     buildAero();
@@ -610,6 +695,7 @@
     var first = srcId;
     srcId = null;           /* force le montage complet au premier chargement */
     load(first);
+    if (metOn) chargerMetars(true);
   }
 
   if (document.readyState === 'loading') {

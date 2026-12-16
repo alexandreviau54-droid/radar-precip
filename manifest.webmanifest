@@ -1,0 +1,12 @@
+{
+  "name": "Radar des precipitations",
+  "short_name": "Radar",
+  "description": "Cartographie des precipitations en direct",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0a0e14",
+  "theme_color": "#0a0e14",
+  "lang": "fr-CA"
+}

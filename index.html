@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0a0e14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Radar">
+<meta name="description" content="Cartographie des precipitations en direct - radar Environnement Canada 1 km et mosaique mondiale">
+<title>Radar des precipitations</title>
+<link rel="icon" href="data:,">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="map" aria-label="Carte radar"></div>
+
+<!-- ====== BANDEAU HAUT : etat de la donnee ====== -->
+<header id="hud" class="panel">
+  <div class="hud-row">
+    <span class="tag" id="tag-source">RADAR</span>
+    <span class="hud-src" id="hud-source">Chargement</span>
+    <span class="hud-spacer"></span>
+    <span class="hud-age" id="hud-age"></span>
+  </div>
+  <div class="hud-row hud-time">
+    <span class="t-local" id="hud-local">--:--</span>
+    <span class="t-sep">/</span>
+    <span class="t-zulu" id="hud-zulu">----Z</span>
+    <span class="hud-spacer"></span>
+    <span class="t-rel" id="hud-rel"></span>
+  </div>
+</header>
+
+<!-- ====== BOUTONS DROITE ====== -->
+<div id="tools">
+  <button id="btn-locate" class="tool" title="Ma position" aria-label="Ma position">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="currentColor"/><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 1.5v3.2M12 19.3v3.2M1.5 12h3.2M19.3 12h3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+  </button>
+  <button id="btn-legend" class="tool" title="Legende" aria-label="Legende"><span class="tool-txt">dBZ</span></button>
+  <button id="btn-aero" class="tool" title="Aerodromes" aria-label="Aerodromes">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 2.6c.8 0 1.3.9 1.3 2v4.6l7.1 4.2v1.9l-7.1-2.2v4.3l2.3 1.7v1.5L12 19.9l-3.6.7v-1.5l2.3-1.7v-4.3L3.6 15.3v-1.9l7.1-4.2V4.6c0-1.1.5-2 1.3-2z" fill="currentColor"/></svg>
+  </button>
+  <button id="btn-refresh" class="tool" title="Actualiser" aria-label="Actualiser">
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.4-5.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 3.5V9h-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+</div>
+
+<!-- ====== LEGENDE ====== -->
+<aside id="legend" class="panel" hidden>
+  <div class="legend-head">
+    <span class="legend-title" id="legend-title">Intensite</span>
+    <button id="legend-close" class="legend-x" aria-label="Fermer">&times;</button>
+  </div>
+  <div id="legend-body"></div>
+</aside>
+
+<!-- ====== BARRE DU BAS : animation ====== -->
+<footer id="dock" class="panel">
+  <div class="dock-track">
+    <button id="btn-play" class="play" aria-label="Lecture / pause">
+      <svg id="ico-play" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M7 4.5l12 7.5-12 7.5z" fill="currentColor"/></svg>
+      <svg id="ico-pause" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" class="is-off"><path d="M7 4.5h3.6v15H7zM13.4 4.5H17v15h-3.6z" fill="currentColor"/></svg>
+    </button>
+    <div class="slider-wrap">
+      <input id="scrub" type="range" min="0" max="0" value="0" step="1" aria-label="Position dans l animation">
+      <div class="scale">
+        <span id="scale-start">-</span>
+        <span id="scale-mid"></span>
+        <span id="scale-end">maintenant</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="dock-row">
+    <div class="seg" role="group" aria-label="Source radar">
+      <button class="seg-b is-on" data-src="canada">Canada 1 km</button>
+      <button class="seg-b" data-src="monde">Monde</button>
+    </div>
+    <label class="opa">
+      <span>Opacite</span>
+      <input id="opacity" type="range" min="20" max="100" value="80" step="5" aria-label="Opacite du radar">
+    </label>
+  </div>
+  <div class="credit" id="credit"></div>
+</footer>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script src="vendor/leaflet.js"></script>
+<script src="aerodromes.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,620 @@
+/* =====================================================================
+   Radar des precipitations
+   Deux sources, une seule interface :
+     - Canada 1 km : composite radar nord-americain d Environnement et
+       Changement climatique Canada (GeoMet, WMS), images aux 6 minutes,
+       pluie et neige en deux couches superposees.
+     - Monde : mosaique RainViewer, images aux 10 minutes, couverture
+       mondiale, avec prevision immediate quand elle est publiee.
+   Aucune cle d API, aucun compte, aucune donnee personnelle ne sort d ici.
+   ===================================================================== */
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------
+     Reglages
+     ------------------------------------------------------------------ */
+  var EC_URL   = 'https://geo.weather.gc.ca/geomet';
+  var RV_URL   = 'https://api.rainviewer.com/public/weather-maps.json';
+  var ESRI     = 'https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/';
+  var RV_MAXZ  = 7;                // RainViewer gratuit : rien au-dela du zoom 7
+  var EC_MAX   = 13;               // 13 images x 6 min = 72 min d historique
+  var REFRESH  = 5 * 60 * 1000;    // rafraichissement automatique
+  var STEP     = 420;              // ms entre deux images de la boucle
+  var HOLD     = 1700;             // ms d arret sur la derniere image
+  var WAIT_MAX = 3500;             // ms d attente maximale du chargement
+  var RETINA   = (window.devicePixelRatio || 1) > 1.4;
+  var HOME     = [45.52, -73.58];  // Montreal
+  var HOME_Z   = 8;
+
+  /* Palette officielle d Environnement Canada, relevee le 2026-12-15 sur
+     GetLegendGraphic (styles Radar-Rain_Dis-14colors_Fr et Radar-Snow...).
+     Du plus faible au plus fort. */
+  var EC_COLORS = ['#98cbfe', '#0098fe', '#00fe66', '#00cb00', '#009800',
+                   '#006600', '#fefe00', '#fecb00', '#fe9800', '#fe6600',
+                   '#fe0000', '#fe0298', '#9833cb', '#660098'];
+  var EC_RAIN_TICKS = ['0', '4', '16', '50', '200 mm/h'];
+  var EC_SNOW_TICKS = ['0', '0,5', '1,5', '5', '20 cm/h'];
+
+  /* Rampe reelle du schema 6 de RainViewer, relevee le 2026-12-15 en
+     echantillonnant ses propres tuiles (du plus faible au plus fort).
+     C est un degrade continu, pas une echelle a paliers. */
+  var RV_GRAD = 'linear-gradient(to right,#004a70,#0077aa,#00a3e0,#88ddee,' +
+                '#ded097,#8b826d,#ffee00,#ffaa00,#ff4400,#d91b00)';
+  var RV_TICKS = ['faible', 'modere', 'fort'];
+
+  /* ------------------------------------------------------------------
+     Etat
+     ------------------------------------------------------------------ */
+  var map, srcId, frames = [], cur = -1, lastObs = null;
+  var playing = true, timer = null, pending = -1, pendingSince = 0;
+  var opa = 0.8, aeroOn = true, busy = false, refreshTimer = null;
+  var meMarker = null, meCircle = null, aeroLayer = null, scrubbing = false;
+
+  var el = {};
+  ['hud-source', 'hud-age', 'hud-local', 'hud-zulu', 'hud-rel', 'scrub',
+   'scale-start', 'scale-mid', 'scale-end', 'btn-play', 'ico-play',
+   'ico-pause', 'opacity', 'credit', 'legend', 'legend-body', 'legend-title',
+   'btn-legend', 'btn-aero', 'btn-locate', 'btn-refresh', 'legend-close',
+   'toast'].forEach(function (id) {
+    el[id.replace(/-(\w)/g, function (m, c) { return c.toUpperCase(); })] =
+      document.getElementById(id);
+  });
+
+  /* ------------------------------------------------------------------
+     Memoire locale (preferences seulement, rien de personnel)
+     ------------------------------------------------------------------ */
+  function remember(k, v) {
+    try { localStorage.setItem('radar.' + k, JSON.stringify(v)); } catch (e) {}
+  }
+  function recall(k, d) {
+    try {
+      var v = localStorage.getItem('radar.' + k);
+      return v === null ? d : JSON.parse(v);
+    } catch (e) { return d; }
+  }
+
+  /* ------------------------------------------------------------------
+     Formats de temps
+     ------------------------------------------------------------------ */
+  function p2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtLocal(d) { return p2(d.getHours()) + ':' + p2(d.getMinutes()); }
+  function fmtZulu(d) { return p2(d.getUTCHours()) + p2(d.getUTCMinutes()) + 'Z'; }
+  function minutesFrom(d, ref) { return Math.round((d.getTime() - ref.getTime()) / 60000); }
+
+  /* ------------------------------------------------------------------
+     Sources
+     ------------------------------------------------------------------ */
+  var SOURCES = {
+    canada: {
+      short:  'Canada 1 km',
+      credit: 'Radar : Environnement et Changement climatique Canada (GeoMet), ' +
+              'composite nord-americain 1 km, pluie et neige. ' +
+              'Fond de carte : Esri World Dark Gray.',
+      load:   loadCanada,
+      build:  buildCanada,
+      legend: legendCanada
+    },
+    monde: {
+      short:  'Monde',
+      credit: 'Radar : RainViewer, mosaique mondiale. ' +
+              'Fond de carte : Esri World Dark Gray.',
+      load:   loadMonde,
+      build:  buildMonde,
+      legend: legendMonde
+    }
+  };
+
+  /* ---- Canada : capacites WMS, puis images aux 6 minutes ---- */
+  function loadCanada() {
+    var u = EC_URL + '?service=WMS&version=1.3.0&request=GetCapabilities' +
+            '&LAYER=RADAR_1KM_RRAI&t=' + Date.now();
+    return fetch(u, { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('GeoMet ' + r.status);
+        return r.text();
+      })
+      .then(function (xml) {
+        var m = xml.match(/<Dimension[^>]*name="time"[^>]*default="([^"]+)"[^>]*>([^<]*)</i);
+        if (!m) throw new Error('axe du temps introuvable');
+        var last = new Date(m[1]);
+        if (isNaN(last.getTime())) throw new Error('date illisible');
+        var stepMin = 6;
+        var sm = (m[2] || '').match(/PT(\d+)M/i);
+        if (sm) stepMin = parseInt(sm[1], 10) || 6;
+        var first = null;
+        var rm = (m[2] || '').match(/^\s*([0-9TZ:\-\.]+)\//);
+        if (rm) first = new Date(rm[1]);
+
+        var out = [];
+        for (var i = EC_MAX - 1; i >= 0; i--) {
+          var t = new Date(last.getTime() - i * stepMin * 60000);
+          if (first && !isNaN(first.getTime()) && t < first) continue;
+          out.push({ t: t, iso: t.toISOString().replace(/\.\d+Z$/, 'Z'), kind: 'obs' });
+        }
+        if (!out.length) throw new Error('aucune image');
+        return out;
+      });
+  }
+
+  function ecLayer(layerName, iso) {
+    return L.tileLayer.wms(EC_URL, {
+      layers: layerName,
+      format: 'image/png',
+      transparent: true,
+      TIME: iso,
+      opacity: 0,
+      pane: 'radarPane',
+      tileSize: 256,
+      maxNativeZoom: 10,
+      keepBuffer: 0,
+      updateWhenIdle: true,
+      className: 'radar-tiles'
+    });
+  }
+  function buildCanada(f) {
+    return [ecLayer('RADAR_1KM_RRAI', f.iso), ecLayer('RADAR_1KM_RSNO', f.iso)];
+  }
+
+  /* ---- Monde : RainViewer ---- */
+  function loadMonde() {
+    return fetch(RV_URL, { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('RainViewer ' + r.status);
+        return r.json();
+      })
+      .then(function (j) {
+        var host = j.host || 'https://tilecache.rainviewer.com';
+        var past = (j.radar && j.radar.past) || [];
+        var fc   = (j.radar && j.radar.nowcast) || [];
+        var out = [];
+        past.forEach(function (p) {
+          out.push({ t: new Date(p.time * 1000), url: host + p.path, kind: 'obs' });
+        });
+        fc.forEach(function (p) {
+          out.push({ t: new Date(p.time * 1000), url: host + p.path, kind: 'fc' });
+        });
+        if (!out.length) throw new Error('aucune image');
+        return out;
+      });
+  }
+
+  function buildMonde(f) {
+    var size = RETINA ? 512 : 256;
+    return [L.tileLayer(f.url + '/' + size + '/{z}/{x}/{y}/6/1_0.png', {
+      opacity: 0,
+      pane: 'radarPane',
+      tileSize: 256,
+      maxNativeZoom: RV_MAXZ,
+      keepBuffer: 0,
+      updateWhenIdle: true,
+      className: 'radar-tiles'
+    })];
+  }
+
+  /* ------------------------------------------------------------------
+     Legendes
+     ------------------------------------------------------------------ */
+  function ramp(colors) {
+    return '<div class="lg-scale">' +
+      colors.map(function (c) { return '<i style="background:' + c + '"></i>'; }).join('') +
+      '</div>';
+  }
+  function ticks(list) {
+    return '<div class="lg-ticks">' +
+      list.map(function (t) { return '<span>' + t + '</span>'; }).join('') + '</div>';
+  }
+  function legendCanada() {
+    el.legendTitle.textContent = 'Taux de precipitation';
+    el.legendBody.innerHTML =
+      '<div class="lg-sub">Pluie</div>' + ramp(EC_COLORS) + ticks(EC_RAIN_TICKS) +
+      '<div class="lg-sub">Neige</div>' + ramp(EC_COLORS) + ticks(EC_SNOW_TICKS) +
+      '<p class="lg-note">Echelle officielle d Environnement Canada. Les deux ' +
+      'couches sont affichees ensemble : la couleur se lit sur la pluie au sud, ' +
+      'sur la neige quand il gele.</p>';
+  }
+  function legendMonde() {
+    el.legendTitle.textContent = 'Intensite';
+    el.legendBody.innerHTML =
+      '<div class="lg-grad" style="background:' + RV_GRAD + '"></div>' +
+      ticks(RV_TICKS) +
+      '<p class="lg-note">Echelle continue de RainViewer. Le service ne publie ' +
+      'pas les seuils chiffres : la lecture est comparative, pas quantitative. ' +
+      'Elle ne distingue pas non plus la pluie de la neige. Pour des chiffres, ' +
+      'passer a la source Canada 1 km.</p>';
+  }
+
+  /* ------------------------------------------------------------------
+     Carte
+     ------------------------------------------------------------------ */
+  function buildMap() {
+    var view = recall('view', null);
+    map = L.map('map', {
+      center: (view && view.c) || HOME,
+      zoom: (view && view.z) || HOME_Z,
+      minZoom: 3,
+      maxZoom: 13,
+      zoomControl: window.innerWidth >= 900,
+      attributionControl: false,
+      preferCanvas: true,
+      worldCopyJump: true
+    });
+
+    map.createPane('basePane');   map.getPane('basePane').style.zIndex = 200;
+    map.createPane('radarPane');  map.getPane('radarPane').style.zIndex = 350;
+    map.createPane('labelPane');  map.getPane('labelPane').style.zIndex = 450;
+    map.getPane('labelPane').style.pointerEvents = 'none';
+
+    L.tileLayer(ESRI + 'World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 13, maxNativeZoom: 16, pane: 'basePane'
+    }).addTo(map);
+
+    L.tileLayer(ESRI + 'World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 13, maxNativeZoom: 16, pane: 'labelPane'
+    }).addTo(map);
+
+    L.control.scale({ metric: true, imperial: true, position: 'bottomleft' }).addTo(map);
+
+    map.on('moveend zoomend', function () {
+      var c = map.getCenter();
+      remember('view', { c: [+c.lat.toFixed(4), +c.lng.toFixed(4)], z: map.getZoom() });
+      if (aeroLayer) refreshAeroLabels();
+    });
+    map.on('movestart zoomstart', function () { pruneTo(cur); });
+  }
+
+  /* ------------------------------------------------------------------
+     Aerodromes
+     ------------------------------------------------------------------ */
+  function buildAero() {
+    if (typeof AERODROMES === 'undefined') return;
+    aeroLayer = L.layerGroup([], { pane: 'markerPane' });
+    AERODROMES.forEach(function (a) {
+      var m = L.marker([a.y, a.x], {
+        icon: L.divIcon({
+          className: 'aero',
+          html: '<div class="aero-dot"></div><div class="aero-lbl">' + a.c + '</div>',
+          iconSize: [7, 7]
+        }),
+        interactive: true,
+        keyboard: false
+      });
+      m.bindTooltip(a.c + ' - ' + a.n, { direction: 'top', offset: [0, -6] });
+      aeroLayer.addLayer(m);
+    });
+    if (aeroOn) { aeroLayer.addTo(map); refreshAeroLabels(); }
+    el.btnAero.classList.toggle('is-on', aeroOn);
+  }
+  function refreshAeroLabels() {
+    var show = map.getZoom() >= 7;
+    document.querySelectorAll('.aero-lbl').forEach(function (n) {
+      n.style.display = show ? '' : 'none';
+    });
+  }
+
+  /* ------------------------------------------------------------------
+     Montage et affichage des images
+     ------------------------------------------------------------------ */
+  function mount(i) {
+    var f = frames[i];
+    if (!f || f.layers) return;
+    f.layers = SOURCES[srcId].build(f);
+    f.layers.forEach(function (l) {
+      l._loaded = false;
+      l.on('load', function () { l._loaded = true; });
+      l.setOpacity(0);
+      l.addTo(map);
+    });
+  }
+  function unmount(i) {
+    var f = frames[i];
+    if (!f || !f.layers) return;
+    f.layers.forEach(function (l) { map.removeLayer(l); });
+    f.layers = null;
+  }
+  function unmountAll() { frames.forEach(function (f, i) { unmount(i); }); }
+  function ready(i) {
+    var f = frames[i];
+    if (!f || !f.layers) return false;
+    return f.layers.every(function (l) { return l._loaded; });
+  }
+  function pruneTo(i) {
+    for (var j = 0; j < frames.length; j++) {
+      if (j < i - 1 || j > i + 2) unmount(j);
+    }
+  }
+
+  function render(i) {
+    if (i < 0 || i >= frames.length) return;
+    mount(i);
+    for (var j = 0; j < frames.length; j++) {
+      var f = frames[j];
+      if (!f.layers) continue;
+      var o = (j === i) ? opa : 0;
+      f.layers.forEach(function (l) { l.setOpacity(o); });
+    }
+    cur = i;
+    pruneTo(i);
+    mount(i + 1);
+    mount(i + 2);
+    if (!scrubbing) el.scrub.value = i;
+    el.scrub.classList.toggle('is-fc', frames[i].kind === 'fc');
+    paintHud();
+  }
+
+  /* ------------------------------------------------------------------
+     Animation
+     ------------------------------------------------------------------ */
+  function schedule(ms) { clearTimeout(timer); timer = setTimeout(tick, ms); }
+
+  function tick() {
+    if (!playing || !frames.length) return;
+    if (pending < 0) {
+      pending = (cur + 1) % frames.length;
+      pendingSince = Date.now();
+      mount(pending);
+    }
+    if (!ready(pending) && Date.now() - pendingSince < WAIT_MAX) {
+      el.btnPlay.classList.add('is-wait');
+      schedule(110);
+      return;
+    }
+    el.btnPlay.classList.remove('is-wait');
+    var i = pending;
+    pending = -1;
+    render(i);
+    schedule(i === frames.length - 1 ? HOLD : STEP);
+  }
+
+  function setPlaying(on) {
+    playing = on;
+    /* Attention : la propriete .hidden n existe pas sur un element SVG,
+       lui affecter une valeur ne fait rien. On bascule une classe. */
+    el.icoPlay.classList.toggle('is-off', on);
+    el.icoPause.classList.toggle('is-off', !on);
+    el.btnPlay.setAttribute('aria-label', on ? 'Pause' : 'Lecture');
+    clearTimeout(timer);
+    pending = -1;
+    el.btnPlay.classList.remove('is-wait');
+    if (on) schedule(cur === frames.length - 1 ? HOLD : STEP);
+  }
+
+  /* ------------------------------------------------------------------
+     Bandeau d etat
+     ------------------------------------------------------------------ */
+  function paintHud() {
+    var f = frames[cur];
+    if (!f) return;
+    el.hudLocal.textContent = fmtLocal(f.t);
+    el.hudZulu.textContent  = fmtZulu(f.t);
+
+    var d = lastObs ? minutesFrom(f.t, lastObs) : 0;
+    el.hudRel.textContent = d === 0 ? 'derniere image'
+                          : (d > 0 ? '+' + d + ' min (prevision)' : d + ' min');
+
+    if (lastObs) {
+      var age = Math.round((Date.now() - lastObs.getTime()) / 60000);
+      var cls = 'hud-age', txt;
+      if (age <= 1)       txt = 'a jour';
+      else if (age <= 15) txt = 'il y a ' + age + ' min';
+      else if (age <= 45) { txt = 'retard ' + age + ' min'; cls += ' is-old'; }
+      else                { txt = 'donnees de ' + age + ' min'; cls += ' is-dead'; }
+      el.hudAge.className = cls;
+      el.hudAge.textContent = txt;
+    }
+  }
+
+  function paintScale() {
+    if (!frames.length || !lastObs) return;
+    var a = minutesFrom(frames[0].t, lastObs);
+    var z = minutesFrom(frames[frames.length - 1].t, lastObs);
+    el.scaleStart.textContent = a + ' min';
+    el.scaleEnd.textContent   = z > 0 ? '+' + z + ' min' : 'maintenant';
+    el.scaleMid.textContent   = frames.length + ' images';
+  }
+
+  /* ------------------------------------------------------------------
+     Chargement d une source
+     ------------------------------------------------------------------ */
+  function load(id, silent) {
+    if (busy) return;
+    busy = true;
+    el.btnRefresh.classList.add('is-busy');
+    var next = id || srcId;
+
+    SOURCES[next].load().then(function (list) {
+      var changeSrc = (next !== srcId);
+      if (changeSrc || !frames.length) {
+        unmountAll();
+        frames = list;
+      } else {
+        /* meme source : on garde les couches deja chargees */
+        var byKey = {};
+        frames.forEach(function (f) { byKey[f.t.getTime()] = f; });
+        frames = list.map(function (f) {
+          var old = byKey[f.t.getTime()];
+          if (old && old.layers) { f.layers = old.layers; delete byKey[f.t.getTime()]; }
+          return f;
+        });
+        Object.keys(byKey).forEach(function (k) {
+          var f = byKey[k];
+          if (f.layers) f.layers.forEach(function (l) { map.removeLayer(l); });
+        });
+      }
+      srcId = next;
+      remember('src', srcId);
+
+      lastObs = null;
+      frames.forEach(function (f) {
+        if (f.kind === 'obs' && (!lastObs || f.t > lastObs)) lastObs = f.t;
+      });
+
+      el.hudSource.textContent = SOURCES[srcId].short;
+      el.credit.textContent = SOURCES[srcId].credit;
+      el.scrub.max = frames.length - 1;
+      paintScale();
+      SOURCES[srcId].legend();
+      measureDock();
+      document.querySelectorAll('.seg-b').forEach(function (b) {
+        b.classList.toggle('is-on', b.dataset.src === srcId);
+      });
+
+      cur = -1;
+      render(frames.length - 1);
+      lastFetchOk = Date.now();
+      if (!silent) toast(SOURCES[srcId].short + ' - ' + frames.length + ' images chargees');
+      setPlaying(playing);
+    }).catch(function (e) {
+      toast('Source indisponible : ' + (e && e.message ? e.message : 'erreur reseau'));
+      if (!frames.length && next !== 'monde') { busy = false; el.btnRefresh.classList.remove('is-busy'); load('monde'); return; }
+    }).then(function () {
+      busy = false;
+      el.btnRefresh.classList.remove('is-busy');
+    });
+  }
+  var lastFetchOk = 0;
+
+  /* ------------------------------------------------------------------
+     Position
+     ------------------------------------------------------------------ */
+  function locate() {
+    if (!navigator.geolocation) { toast('Position non disponible sur cet appareil'); return; }
+    el.btnLocate.classList.add('is-busy');
+    navigator.geolocation.getCurrentPosition(function (pos) {
+      el.btnLocate.classList.remove('is-busy');
+      var ll = [pos.coords.latitude, pos.coords.longitude];
+      if (meMarker) { map.removeLayer(meMarker); map.removeLayer(meCircle); }
+      meCircle = L.circle(ll, {
+        radius: Math.max(pos.coords.accuracy || 0, 60),
+        color: '#36c3ff', weight: 1, fillColor: '#36c3ff', fillOpacity: 0.1
+      }).addTo(map);
+      meMarker = L.marker(ll, {
+        icon: L.divIcon({ className: '', html: '<div class="me-dot"></div>', iconSize: [14, 14] }),
+        interactive: false
+      }).addTo(map);
+      map.setView(ll, Math.max(map.getZoom(), 9));
+    }, function () {
+      el.btnLocate.classList.remove('is-busy');
+      toast('Position refusee ou indisponible');
+    }, { enableHighAccuracy: false, timeout: 9000, maximumAge: 120000 });
+  }
+
+  /* ------------------------------------------------------------------
+     Message passager
+     ------------------------------------------------------------------ */
+  function measureDock() {
+    var d = document.getElementById('dock');
+    if (d) document.documentElement.style.setProperty('--dock-h', d.offsetHeight + 'px');
+  }
+
+  var toastTimer = null;
+  function toast(msg) {
+    el.toast.textContent = msg;
+    el.toast.classList.add('is-up');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.toast.classList.remove('is-up'); }, 2600);
+  }
+
+  /* ------------------------------------------------------------------
+     Commandes
+     ------------------------------------------------------------------ */
+  function wire() {
+    el.btnPlay.addEventListener('click', function () { setPlaying(!playing); });
+
+    el.scrub.addEventListener('input', function () {
+      scrubbing = true;
+      setPlaying(false);
+      render(parseInt(el.scrub.value, 10));
+    });
+    el.scrub.addEventListener('change', function () { scrubbing = false; });
+
+    el.opacity.addEventListener('input', function () {
+      opa = parseInt(el.opacity.value, 10) / 100;
+      remember('opa', opa);
+      var f = frames[cur];
+      if (f && f.layers) f.layers.forEach(function (l) { l.setOpacity(opa); });
+    });
+
+    document.querySelectorAll('.seg-b').forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (b.dataset.src === srcId || busy) return;
+        load(b.dataset.src);
+      });
+    });
+
+    el.btnLegend.addEventListener('click', function () {
+      var open = el.legend.hidden;
+      el.legend.hidden = !open;
+      el.btnLegend.classList.toggle('is-on', open);
+    });
+    el.legendClose.addEventListener('click', function () {
+      el.legend.hidden = true;
+      el.btnLegend.classList.remove('is-on');
+    });
+
+    el.btnAero.addEventListener('click', function () {
+      aeroOn = !aeroOn;
+      remember('aero', aeroOn);
+      el.btnAero.classList.toggle('is-on', aeroOn);
+      if (!aeroLayer) return;
+      if (aeroOn) { aeroLayer.addTo(map); refreshAeroLabels(); }
+      else map.removeLayer(aeroLayer);
+    });
+
+    window.addEventListener('resize', function () {
+      measureDock();
+      if (aeroLayer) refreshAeroLabels();
+    });
+    window.addEventListener('orientationchange', function () { setTimeout(measureDock, 300); });
+
+    el.btnLocate.addEventListener('click', locate);
+    el.btnRefresh.addEventListener('click', function () { load(srcId); });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === ' ') { e.preventDefault(); setPlaying(!playing); }
+      if (e.key === 'ArrowLeft')  { setPlaying(false); render(Math.max(0, cur - 1)); }
+      if (e.key === 'ArrowRight') { setPlaying(false); render(Math.min(frames.length - 1, cur + 1)); }
+    });
+
+    /* Retour a l ecran : si la donnee a vieilli, on la recharge. */
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastFetchOk > 3 * 60 * 1000) load(srcId, true);
+      paintHud();
+    });
+
+    refreshTimer = setInterval(function () {
+      if (document.visibilityState === 'visible') load(srcId, true);
+      paintHud();
+    }, REFRESH);
+
+    setInterval(paintHud, 30000);
+  }
+
+  /* ------------------------------------------------------------------
+     Depart
+     ------------------------------------------------------------------ */
+  function start() {
+    srcId  = recall('src', 'canada');
+    if (!SOURCES[srcId]) srcId = 'canada';
+    opa    = recall('opa', 0.8);
+    aeroOn = recall('aero', true);
+    el.opacity.value = Math.round(opa * 100);
+
+    buildMap();
+    buildAero();
+    wire();
+    measureDock();
+    setPlaying(true);
+
+    var first = srcId;
+    srcId = null;           /* force le montage complet au premier chargement */
+    load(first);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start);
+  } else {
+    start();
+  }
+})();

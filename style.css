@@ -68,7 +68,8 @@ html,body{margin:0;padding:0;height:100%;overflow:hidden;background:var(--bg);co
 /* ---------- legende ---------- */
 #legend{position:fixed;z-index:520;right:calc(60px + var(--safe-r));top:calc(10px + var(--safe-t));
   width:204px;padding:9px 10px 10px;max-height:62vh;overflow:auto}
-@media (max-width:420px){ #legend{top:calc(96px + var(--safe-t));right:calc(10px + var(--safe-r))} }
+/* Sous 580 px, la legende ne peut pas tenir a cote du bandeau : elle passe dessous. */
+@media (max-width:580px){ #legend{top:calc(96px + var(--safe-t));right:calc(10px + var(--safe-r))} }
 .legend-head{display:flex;align-items:center;gap:8px;margin-bottom:7px}
 .legend-title{font-family:var(--mono);font-size:10px;letter-spacing:.12em;color:var(--dim);text-transform:uppercase}
 .legend-x{margin-left:auto;background:none;border:0;color:var(--dim);font-size:19px;line-height:1;cursor:pointer;padding:0 2px}
@@ -77,6 +78,7 @@ html,body{margin:0;padding:0;height:100%;overflow:hidden;background:var(--bg);co
 .lg-grad{height:13px;border-radius:3px;border:1px solid var(--line)}
 .lg-ticks{display:flex;justify-content:space-between;font-family:var(--mono);font-size:9.5px;color:var(--dim);margin-top:3px}
 .lg-note{font-size:10.5px;color:var(--dim);line-height:1.45;margin-top:7px}
+.lg-note b{color:var(--txt);font-weight:600}
 .lg-sub{font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;color:var(--dim);
   text-transform:uppercase;margin:9px 0 4px}
 

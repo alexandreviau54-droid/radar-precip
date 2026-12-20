@@ -46,11 +46,12 @@
   /* ------------------------------------------------------------------
      Etat
      ------------------------------------------------------------------ */
-  var map, srcId, frames = [], cur = -1, lastObs = null;
+  var map, srcId, frames = [], cur = -1, lastObs = null, minuteurVue = null;
   var playing = true, timer = null, pending = -1, pendingSince = 0;
   var opa = 0.8, aeroOn = true, busy = false, refreshTimer = null;
   var meMarker = null, meCircle = null, aeroLayer = null, scrubbing = false;
   var metOn = false, metars = {}, metAt = 0, metMarqueurs = {};
+  var prev = null, framesPrev = [], listeRadar = [], prevAt = 0, prevEnCours = false;
 
   var el = {};
   ['hud-source', 'hud-age', 'hud-local', 'hud-zulu', 'hud-rel', 'scrub',
@@ -205,6 +206,21 @@
     return '<div class="lg-ticks">' +
       list.map(function (t) { return '<span>' + t + '</span>'; }).join('') + '</div>';
   }
+  function legendePrev() {
+    if (!prev || !framesPrev.length) return '';
+    return '<div class="lg-sub">Prévision</div>' +
+      '<p class="lg-note">Après « maintenant », ce n\'est plus une observation ' +
+      'mais un modèle : ' +
+      (prev.modele === 'HRDPS' ? 'le HRDPS d\'Environnement Canada (2,5 km)'
+                               : 'le meilleur modèle disponible pour la zone') +
+      ', servi par Open-Meteo. Le curseur passe à l\'ambre dès qu\'on entre ' +
+      'dans le futur. Chaque image donne la quantité tombée pendant l\'heure ' +
+      'qui <b>se termine</b> à l\'heure affichée, sur la même échelle que le ' +
+      'radar — en mm pour la pluie, en cm pour la neige. Le dessin est lissé ' +
+      'entre des points espacés d\'environ 25 km : il donne la position et ' +
+      'l\'ampleur, pas le détail d\'un quartier.</p>';
+  }
+
   function legendeMetar() {
     if (!metOn) return '';
     var C = window.METAR.CATS;
@@ -225,7 +241,7 @@
       '<div class="lg-sub">Neige</div>' + ramp(EC_COLORS) + ticks(EC_SNOW_TICKS) +
       '<p class="lg-note">Échelle officielle d\'Environnement Canada. Les deux ' +
       'couches sont affichées ensemble : la couleur se lit sur la pluie au sud, ' +
-      'sur la neige quand il gèle.</p>' + legendeMetar();
+      'sur la neige quand il gèle.</p>' + legendePrev() + legendeMetar();
   }
   function legendMonde() {
     el.legendTitle.textContent = 'Intensité';
@@ -235,7 +251,7 @@
       '<p class="lg-note">Échelle continue de RainViewer. Le service ne publie ' +
       'pas les seuils chiffrés : la lecture est comparative, pas quantitative. ' +
       'Elle ne distingue pas non plus la pluie de la neige. Pour des chiffres, ' +
-      'passer à la source Canada 1 km.</p>' + legendeMetar();
+      'passer à la source Canada 1 km.</p>' + legendePrev() + legendeMetar();
   }
 
   /* ------------------------------------------------------------------
@@ -273,6 +289,10 @@
       var c = map.getCenter();
       remember('view', { c: [+c.lat.toFixed(4), +c.lng.toFixed(4)], z: map.getZoom() });
       if (aeroLayer) refreshAeroLabels();
+      clearTimeout(minuteurVue);
+      minuteurVue = setTimeout(function () {
+        if (!prevCouvreLaVue() && Date.now() - prevAt > 20000) chargerPrevision(true);
+      }, 1200);
     });
     map.on('movestart zoomstart', function () { pruneTo(cur); });
   }
@@ -370,10 +390,24 @@
   /* ------------------------------------------------------------------
      Montage et affichage des images
      ------------------------------------------------------------------ */
+  /* Une image de prevision est une seule tuile peinte ici meme, pas un
+     appel reseau : la grille entiere est deja en memoire. */
+  function construireCouches(f) {
+    if (f.kind === 'fc') {
+      if (!prev) return [];
+      return [L.imageOverlay(window.PREVISION.image(prev, f.ph),
+                             window.PREVISION.bornes(prev),
+                             { opacity: 0, pane: 'radarPane', interactive: false,
+                               className: 'radar-tiles' })];
+    }
+    return SOURCES[srcId].build(f);
+  }
+
   function mount(i) {
     var f = frames[i];
     if (!f || f.layers) return;
-    f.layers = SOURCES[srcId].build(f);
+    f.layers = construireCouches(f);
+    if (!f.layers.length) { f.layers = null; return; }
     f.layers.forEach(function (l) {
       l._loaded = false;
       l.on('load', function () { l._loaded = true; });
@@ -415,6 +449,64 @@
     if (!scrubbing) el.scrub.value = i;
     el.scrub.classList.toggle('is-fc', frames[i].kind === 'fc');
     paintHud();
+  }
+
+  /* ------------------------------------------------------------------
+     Prevision : les heures a venir, ajoutees au bout de la frise
+     ------------------------------------------------------------------ */
+  function viderPrev() {
+    framesPrev.forEach(function (f) {
+      if (f.layers) f.layers.forEach(function (l) { map.removeLayer(l); });
+    });
+    framesPrev = [];
+  }
+
+  function batirFramesPrev() {
+    viderPrev();
+    if (!prev || !prev.heures) return;
+    /* la 1re heure recouvre le present deja montre par le radar */
+    for (var h = 1; h < prev.heures.length; h++) {
+      framesPrev.push({ t: prev.heures[h], kind: 'fc', ph: h });
+    }
+  }
+
+  function recomposer() {
+    var avant = cur >= 0 && frames[cur] ? frames[cur] : null;
+    frames = listeRadar.concat(framesPrev);
+    el.scrub.max = Math.max(0, frames.length - 1);
+    paintScale();
+    measureDock();
+    var i = avant ? frames.indexOf(avant) : -1;
+    cur = i >= 0 ? i : Math.max(0, listeRadar.length - 1);
+    el.scrub.value = cur;
+  }
+
+  function chargerPrevision(silencieux) {
+    if (prevEnCours || !window.PREVISION || !map) return;
+    prevEnCours = true;
+    window.PREVISION.charger(map.getBounds()).then(function (d) {
+      prev = d;
+      prevAt = Date.now();
+      batirFramesPrev();
+      recomposer();
+      SOURCES[srcId].legend();
+      if (!silencieux) toast('Prevision : ' + framesPrev.length + ' heures a venir');
+    }).catch(function (e) {
+      if (!silencieux) toast('Prevision indisponible');
+      prevAt = Date.now();     /* on ne retente pas en boucle */
+    }).then(function () {
+      prevEnCours = false;
+    });
+  }
+
+  /* La grille suit la vue : si le centre sort de sa moitie centrale, on
+     redemande. Un appel pese 145 Ko, donc jamais a chaque glissement. */
+  function prevCouvreLaVue() {
+    if (!prev) return false;
+    var c = map.getCenter();
+    var mLat = (prev.lat1 - prev.lat0) * 0.25, mLon = (prev.lon1 - prev.lon0) * 0.25;
+    return c.lat > prev.lat0 + mLat && c.lat < prev.lat1 - mLat &&
+           c.lng > prev.lon0 + mLon && c.lng < prev.lon1 - mLon;
   }
 
   /* ------------------------------------------------------------------
@@ -463,9 +555,14 @@
     el.hudLocal.textContent = fmtLocal(f.t);
     el.hudZulu.textContent  = fmtZulu(f.t);
 
-    var d = lastObs ? minutesFrom(f.t, lastObs) : 0;
-    el.hudRel.textContent = d === 0 ? 'dernière image'
-                          : (d > 0 ? '+' + d + ' min (prévision)' : d + ' min');
+    if (f.kind === 'fc') {
+      /* une prevision se lit depuis maintenant, pas depuis la derniere image */
+      el.hudRel.textContent = '+' + Math.max(1, heuresDepuisMaintenant(f.t)) +
+                              ' h (prévision)';
+    } else {
+      var d = lastObs ? minutesFrom(f.t, lastObs) : 0;
+      el.hudRel.textContent = d === 0 ? 'dernière image' : ecartTexte(d);
+    }
 
     if (lastObs) {
       var age = Math.round((Date.now() - lastObs.getTime()) / 60000);
@@ -479,12 +576,29 @@
     }
   }
 
+  /* Un ecart se dit en minutes tant qu'il reste lisible, en heures ensuite. */
+  function ecartTexte(d) {
+    var signe = d > 0 ? '+' : '-';
+    var m = Math.abs(d);
+    if (m < 90) return signe + m + ' min';
+    var h = m / 60;
+    var t = (h < 10 && Math.abs(h - Math.round(h)) > 0.05)
+            ? h.toFixed(1).replace('.', ',') : String(Math.round(h));
+    return signe + t + ' h';
+  }
+
+  function heuresDepuisMaintenant(t) {
+    return Math.round((t.getTime() - Date.now()) / 3600000);
+  }
+
   function paintScale() {
     if (!frames.length || !lastObs) return;
     var a = minutesFrom(frames[0].t, lastObs);
-    var z = minutesFrom(frames[frames.length - 1].t, lastObs);
-    el.scaleStart.textContent = a + ' min';
-    el.scaleEnd.textContent   = z > 0 ? '+' + z + ' min' : 'maintenant';
+    var dernier = frames[frames.length - 1];
+    el.scaleStart.textContent = ecartTexte(a);
+    el.scaleEnd.textContent   = dernier.kind === 'fc'
+      ? '+' + Math.max(1, heuresDepuisMaintenant(dernier.t)) + ' h'
+      : 'maintenant';
     el.scaleMid.textContent   = frames.length + ' images';
   }
 
@@ -526,6 +640,8 @@
 
       el.hudSource.textContent = SOURCES[srcId].short;
       el.credit.textContent = SOURCES[srcId].credit;
+      listeRadar = frames;
+      frames = listeRadar.concat(framesPrev);
       el.scrub.max = frames.length - 1;
       paintScale();
       SOURCES[srcId].legend();
@@ -535,13 +651,14 @@
       });
 
       cur = -1;
-      render(frames.length - 1);
+      render(Math.max(0, listeRadar.length - 1));
       lastFetchOk = Date.now();
       if (!silent) toast(SOURCES[srcId].short + ' - ' + frames.length + ' images chargées');
       setPlaying(playing);
     }).catch(function (e) {
       toast('Source indisponible : ' + (e && e.message ? e.message : 'erreur réseau'));
-      if (!frames.length && next !== 'monde') { busy = false; el.btnRefresh.classList.remove('is-busy'); load('monde'); return; }
+      /* on juge sur les images RADAR : la prevision en remplit deja la frise */
+      if (!listeRadar.length && next !== 'monde') { busy = false; el.btnRefresh.classList.remove('is-busy'); load('monde'); return; }
     }).then(function () {
       busy = false;
       el.btnRefresh.classList.remove('is-busy');
@@ -647,6 +764,7 @@
     el.btnRefresh.addEventListener('click', function () {
       load(srcId);
       if (metOn) chargerMetars(true);
+      chargerPrevision(true);
     });
 
     document.addEventListener('keydown', function (e) {
@@ -660,6 +778,7 @@
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - lastFetchOk > 3 * 60 * 1000) load(srcId, true);
       if (metOn && Date.now() - metAt > 8 * 60 * 1000) chargerMetars(true);
+      if (Date.now() - prevAt > 30 * 60 * 1000) chargerPrevision(true);
       paintHud();
     });
 
@@ -667,6 +786,7 @@
       if (document.visibilityState === 'visible') {
         load(srcId, true);
         if (metOn) chargerMetars(true);
+        if (Date.now() - prevAt > 30 * 60 * 1000) chargerPrevision(true);
       }
       paintHud();
     }, REFRESH);
@@ -696,6 +816,7 @@
     srcId = null;           /* force le montage complet au premier chargement */
     load(first);
     if (metOn) chargerMetars(true);
+    chargerPrevision(true);
   }
 
   if (document.readyState === 'loading') {

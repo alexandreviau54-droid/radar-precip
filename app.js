@@ -622,7 +622,7 @@
   /* ------------------------------------------------------------------
      Chargement d une source
      ------------------------------------------------------------------ */
-  function load(id, silent) {
+  function load(id, silent, choisi) {
     if (busy) return;
     busy = true;
     el.btnRefresh.classList.add('is-busy');
@@ -648,7 +648,9 @@
         });
       }
       srcId = next;
-      remember('src', srcId);
+      /* seul un clic enregistre la source : un repli automatique n'est pas
+         une preference, et il ne doit pas survivre a la panne qui l'a cause */
+      if (choisi) remember('src', srcId);
 
       lastObs = null;
       frames.forEach(function (f) {
@@ -761,7 +763,7 @@
     document.querySelectorAll('.seg-b').forEach(function (b) {
       b.addEventListener('click', function () {
         if (b.dataset.src === srcId || busy) return;
-        load(b.dataset.src);
+        load(b.dataset.src, false, true);
       });
     });
 
@@ -815,7 +817,8 @@
 
     refreshTimer = setInterval(function () {
       if (document.visibilityState === 'visible') {
-        load(srcId, true);
+        var voulue = recall('src', 'canada');
+        load(SOURCES[voulue] ? voulue : srcId, true);
         if (metOn) chargerMetars(true);
         if (Date.now() - prevAt > 30 * 60 * 1000) chargerPrevision(true);
       }

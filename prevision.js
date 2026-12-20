@@ -71,10 +71,14 @@ window.PREVISION = (function () {
       var p = 'latitude=' + lats.join(',') + '&longitude=' + lons.join(',') +
               '&hourly=rain,snowfall&forecast_hours=' + HEURES + '&timezone=UTC';
       if (avecModele) p += '&models=gem_hrdps_continental';
-      return fetch(API + '?' + p, { cache: 'no-store' }).then(function (r) {
+      var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      var minuteur = ctl ? setTimeout(function () { ctl.abort(); }, 20000) : null;
+      var opts = ctl ? { cache: 'no-store', signal: ctl.signal } : { cache: 'no-store' };
+      return fetch(API + '?' + p, opts).then(function (r) {
+        if (minuteur) clearTimeout(minuteur);
         if (!r.ok) throw new Error('Open-Meteo ' + r.status);
         return r.json();
-      });
+      }, function (e) { if (minuteur) clearTimeout(minuteur); throw e; });
     }
 
     return requete(hrdps)

@@ -23,6 +23,7 @@
   var STEP     = 420;              // ms entre deux images de la boucle
   var HOLD     = 1700;             // ms d arret sur la derniere image
   var WAIT_MAX = 3500;             // ms d attente maximale du chargement
+  var DELAI    = 20000;            // ms avant d abandonner un appel sortant
   var RETINA   = (window.devicePixelRatio || 1) > 1.4;
   var HOME     = [45.52, -73.58];  // Montreal
   var HOME_Z   = 8;
@@ -47,6 +48,7 @@
      Etat
      ------------------------------------------------------------------ */
   var map, srcId, frames = [], cur = -1, lastObs = null, minuteurVue = null;
+  var repriseRadar = null;
   var playing = true, timer = null, pending = -1, pendingSince = 0;
   var opa = 0.8, aeroOn = true, busy = false, refreshTimer = null;
   var meMarker = null, meCircle = null, aeroLayer = null, scrubbing = false;
@@ -84,6 +86,20 @@
   function fmtZulu(d) { return p2(d.getUTCHours()) + p2(d.getUTCMinutes()) + 'Z'; }
   function minutesFrom(d, ref) { return Math.round((d.getTime() - ref.getTime()) / 60000); }
 
+  /* Un fetch sans delai peut rester pendu pour toujours : tout appel
+     sortant passe par ici. */
+  function fetchDelai(url, ms) {
+    if (typeof AbortController !== 'function') return fetch(url, { cache: 'no-store' });
+    var ctl = new AbortController();
+    var t = setTimeout(function () { ctl.abort(); }, ms || DELAI);
+    return fetch(url, { cache: 'no-store', signal: ctl.signal })
+      .then(function (r) { clearTimeout(t); return r; },
+            function (e) {
+              clearTimeout(t);
+              throw new Error(e && e.name === 'AbortError' ? 'délai dépassé' : 'réseau');
+            });
+  }
+
   /* ------------------------------------------------------------------
      Sources
      ------------------------------------------------------------------ */
@@ -111,7 +127,7 @@
   function loadCanada() {
     var u = EC_URL + '?service=WMS&version=1.3.0&request=GetCapabilities' +
             '&LAYER=RADAR_1KM_RRAI&t=' + Date.now();
-    return fetch(u, { cache: 'no-store' })
+    return fetchDelai(u)
       .then(function (r) {
         if (!r.ok) throw new Error('GeoMet ' + r.status);
         return r.text();
@@ -160,7 +176,7 @@
 
   /* ---- Monde : RainViewer ---- */
   function loadMonde() {
-    return fetch(RV_URL, { cache: 'no-store' })
+    return fetchDelai(RV_URL)
       .then(function (r) {
         if (!r.ok) throw new Error('RainViewer ' + r.status);
         return r.json();
@@ -592,8 +608,9 @@
   }
 
   function paintScale() {
-    if (!frames.length || !lastObs) return;
-    var a = minutesFrom(frames[0].t, lastObs);
+    if (!frames.length) return;
+    var repere = lastObs || new Date();
+    var a = minutesFrom(frames[0].t, repere);
     var dernier = frames[frames.length - 1];
     el.scaleStart.textContent = ecartTexte(a);
     el.scaleEnd.textContent   = dernier.kind === 'fc'
@@ -656,9 +673,23 @@
       if (!silent) toast(SOURCES[srcId].short + ' - ' + frames.length + ' images chargées');
       setPlaying(playing);
     }).catch(function (e) {
-      toast('Source indisponible : ' + (e && e.message ? e.message : 'erreur réseau'));
+      var pourquoi = (e && e.message) ? e.message : 'erreur réseau';
+      toast('Radar indisponible : ' + pourquoi);
       /* on juge sur les images RADAR : la prevision en remplit deja la frise */
-      if (!listeRadar.length && next !== 'monde') { busy = false; el.btnRefresh.classList.remove('is-busy'); load('monde'); return; }
+      if (!listeRadar.length) {
+        el.hudSource.textContent = 'Radar indisponible';
+        el.hudAge.className = 'hud-age is-dead';
+        el.hudAge.textContent = pourquoi;
+        if (next !== 'monde') {
+          busy = false;
+          el.btnRefresh.classList.remove('is-busy');
+          load('monde');
+          return;
+        }
+        /* les deux sources ont echoue : on retente une fois, plus tard */
+        clearTimeout(repriseRadar);
+        repriseRadar = setTimeout(function () { load(recall('src', 'canada'), true); }, 25000);
+      }
     }).then(function () {
       busy = false;
       el.btnRefresh.classList.remove('is-busy');

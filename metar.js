@@ -255,7 +255,12 @@ window.METAR = (function () {
      Chargement
      ------------------------------------------------------------------ */
   function charger(codes) {
-    return fetch(URL_BASE + codes.join(','), { cache: 'no-store' })
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var t = ctl ? setTimeout(function () { ctl.abort(); }, 20000) : null;
+    return fetch(URL_BASE + codes.join(','),
+                 ctl ? { cache: 'no-store', signal: ctl.signal } : { cache: 'no-store' })
+      .then(function (r) { if (t) clearTimeout(t); return r; },
+            function (e) { if (t) clearTimeout(t); throw e; })
       .then(function (r) {
         if (!r.ok) throw new Error('METAR ' + r.status);
         return r.text();

@@ -60,6 +60,7 @@
    'scale-start', 'scale-mid', 'scale-end', 'btn-play', 'ico-play',
    'ico-pause', 'opacity', 'credit', 'legend', 'legend-body', 'legend-title',
    'btn-legend', 'btn-aero', 'btn-met', 'btn-locate', 'btn-refresh', 'legend-close',
+   'btn-scope', 'btn-avions', 'btn-meteo', 'meteo', 'meteo-close', 'meteo-body',
    'toast'].forEach(function (id) {
     el[id.replace(/-(\w)/g, function (m, c) { return c.toUpperCase(); })] =
       document.getElementById(id);
@@ -658,7 +659,7 @@
       });
 
       el.hudSource.textContent = SOURCES[srcId].short;
-      el.credit.textContent = SOURCES[srcId].credit;
+      peindreCredit();
       listeRadar = frames;
       frames = listeRadar.concat(framesPrev);
       el.scrub.max = frames.length - 1;
@@ -741,6 +742,49 @@
   }
 
   /* ------------------------------------------------------------------
+     Meteo du lieu : conditions du moment et trois jours
+     ------------------------------------------------------------------ */
+  function chargerMeteo() {
+    if (!window.METEO) return;
+    var c = map.getCenter();
+    el.btnMeteo.classList.add('is-busy');
+    window.METEO.charger(c.lat, c.lng).then(function (j) {
+      el.meteoBody.innerHTML = window.METEO.fiche(j, lieuTexte());
+    }).catch(function (e) {
+      el.meteoBody.innerHTML = '<div class="mo-vide">Météo indisponible : ' +
+        ((e && e.message) || 'erreur réseau') + '</div>';
+    }).then(function () {
+      el.btnMeteo.classList.remove('is-busy');
+    });
+  }
+  function fermerMeteo() {
+    el.meteo.hidden = true;
+    el.btnMeteo.classList.remove('is-on');
+  }
+  /* On nomme le lieu par l aerodrome le plus proche du centre : c est
+     le seul repere dont on dispose sans appeler un service de plus. */
+  function lieuTexte() {
+    if (typeof AERODROMES === 'undefined' || !window.AVIONS) return null;
+    var c = map.getCenter(), best = null, bd = Infinity;
+    AERODROMES.forEach(function (a) {
+      var d = window.AVIONS.distanceNM(c.lat, c.lng, a.y, a.x);
+      if (d < bd) { bd = d; best = a; }
+    });
+    if (!best || bd > 60) return 'Au centre de la carte';
+    return bd < 6 ? best.n + ' (' + best.c + ')'
+                  : 'Près de ' + best.n + ' (' + best.c + ', ' + Math.round(bd) + ' NM)';
+  }
+
+  function peindreCredit() {
+    if (!srcId) return;
+    var t = SOURCES[srcId].credit;
+    if (window.AVIATION && window.AVIONS && window.AVIATION.carteActive()) {
+      t += ' ' + window.AVIONS.CREDIT;
+    }
+    el.credit.textContent = t;
+  }
+
+  /* ------------------------------------------------------------------
      Commandes
      ------------------------------------------------------------------ */
   function wire() {
@@ -769,6 +813,7 @@
 
     el.btnLegend.addEventListener('click', function () {
       var open = el.legend.hidden;
+      if (open) fermerMeteo();
       el.legend.hidden = !open;
       el.btnLegend.classList.toggle('is-on', open);
     });
@@ -800,7 +845,36 @@
       chargerPrevision(true);
     });
 
+    /* ---- aviation : le scope, les avions sur la carte ---- */
+    el.btnScope.addEventListener('click', function () {
+      if (!window.AVIATION) return;
+      fermerMeteo();
+      el.legend.hidden = true;
+      el.btnLegend.classList.remove('is-on');
+      window.AVIATION.ouvrirScope();
+    });
+    el.btnAvions.addEventListener('click', function () {
+      if (!window.AVIATION) return;
+      var on = window.AVIATION.basculerCarte();
+      el.btnAvions.classList.toggle('is-on', on);
+      peindreCredit();
+    });
+
+    /* ---- meteo du lieu ---- */
+    el.btnMeteo.addEventListener('click', function () {
+      if (!el.meteo.hidden) { fermerMeteo(); return; }
+      el.legend.hidden = true;
+      el.btnLegend.classList.remove('is-on');
+      el.meteo.hidden = false;
+      el.btnMeteo.classList.add('is-on');
+      chargerMeteo();
+    });
+    el.meteoClose.addEventListener('click', fermerMeteo);
+
     document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && window.AVIATION && window.AVIATION.estScope()) {
+        window.AVIATION.fermerScope(); return;
+      }
       if (e.key === ' ') { e.preventDefault(); setPlaying(!playing); }
       if (e.key === 'ArrowLeft')  { setPlaying(false); render(Math.max(0, cur - 1)); }
       if (e.key === 'ArrowRight') { setPlaying(false); render(Math.min(frames.length - 1, cur + 1)); }
@@ -843,6 +917,22 @@
     buildMap();
     buildAero();
     wire();
+    if (window.AVIATION) {
+      window.AVIATION.init(map, {
+        toast: toast,
+        surFermetureScope: function () {
+          /* le zoom du scope est fractionnaire ; la carte reprend un cran
+             entier pour que les tuiles redeviennent nettes */
+          map.setZoom(Math.round(map.getZoom()), { animate: false });
+          measureDock();
+          paintHud();
+        }
+      });
+      if (window.AVIATION.rappel('carte', false)) {
+        window.AVIATION.basculerCarte();
+        el.btnAvions.classList.add('is-on');
+      }
+    }
     measureDock();
     setPlaying(true);
 

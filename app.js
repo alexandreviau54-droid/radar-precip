@@ -20,9 +20,17 @@
   var RV_MAXZ  = 7;                // RainViewer gratuit : rien au-dela du zoom 7
   var EC_MAX   = 13;               // 13 images x 6 min = 72 min d historique
   var REFRESH  = 5 * 60 * 1000;    // rafraichissement automatique
-  var STEP     = 400;              // ms entre deux images de la boucle (560 trouve lent, 2026-12-29)
-  var FONDU    = 280;              // ms de fondu d une image a la suivante
-  var HOLD     = 1300;             // ms d arret sur la derniere image
+  /* Vitesse de la boucle, au choix dans la barre du bas (560 ms puis 400
+     trouves lents par Alexandre le 2026-12-29 : il regle lui-meme). */
+  var VITESSES = {
+    1: { step: 320, fondu: 220, hold: 1200 },
+    2: { step: 170, fondu: 110, hold: 900 },
+    3: { step: 100, fondu: 60,  hold: 700 }
+  };
+  var vitesse  = 2;
+  var STEP     = VITESSES[vitesse].step;   // ms entre deux images de la boucle
+  var FONDU    = VITESSES[vitesse].fondu;  // ms de fondu d une image a la suivante
+  var HOLD     = VITESSES[vitesse].hold;   // ms d arret sur la derniere image
   var WAIT_MAX = 3500;             // ms d attente maximale du chargement
   var DELAI    = 20000;            // ms avant d abandonner un appel sortant
   var RETINA   = (window.devicePixelRatio || 1) > 1.4;
@@ -341,7 +349,18 @@
      boucle ne s arrete plus a chaque image. */
   function prechauffer() {
     if (!window.LISSAGE || srcId !== 'canada' || !listeRadar.length) return;
-    window.LISSAGE.prechauffer(map, listeRadar.map(function (f) { return f.iso; }), 11);
+    window.LISSAGE.prechauffer(map, listeRadar.map(function (f) { return f.iso; }));
+  }
+
+  function reglerVitesse(v, retenir) {
+    if (!VITESSES[v]) v = 2;
+    vitesse = v;
+    STEP = VITESSES[v].step; FONDU = VITESSES[v].fondu; HOLD = VITESSES[v].hold;
+    if (retenir) remember('vitesse', v);
+    document.querySelectorAll('.seg-b[data-vitesse]').forEach(function (b) {
+      b.classList.toggle('is-on', parseInt(b.dataset.vitesse, 10) === v);
+    });
+    if (playing) setPlaying(true);
   }
 
   /* ------------------------------------------------------------------
@@ -740,7 +759,7 @@
       paintScale();
       SOURCES[srcId].legend();
       measureDock();
-      document.querySelectorAll('.seg-b').forEach(function (b) {
+      document.querySelectorAll('.seg-b[data-src]').forEach(function (b) {
         b.classList.toggle('is-on', b.dataset.src === srcId);
       });
 
@@ -879,10 +898,15 @@
       if (f && f.layers) f.layers.forEach(function (l) { l.setOpacity(opa); });
     });
 
-    document.querySelectorAll('.seg-b').forEach(function (b) {
+    document.querySelectorAll('.seg-b[data-src]').forEach(function (b) {
       b.addEventListener('click', function () {
         if (b.dataset.src === srcId || busy) return;
         load(b.dataset.src, false, true);
+      });
+    });
+    document.querySelectorAll('.seg-b[data-vitesse]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        reglerVitesse(parseInt(b.dataset.vitesse, 10), true);
       });
     });
 
@@ -988,6 +1012,7 @@
     metOn  = recall('met', false);
     el.opacity.value = Math.round(opa * 100);
     el.btnMet.classList.toggle('is-on', metOn);
+    reglerVitesse(parseInt(recall('vitesse', 2), 10), false);
 
     buildMap();
     buildAero();

@@ -1,21 +1,23 @@
 /* =====================================================================
-   LISSAGE - le radar canadien dessiné sans blocs
+   LISSAGE - le radar canadien dessiné sans blocs, une image par trame
    Les tuiles de GeoMet sont des cellules de 1 km peintes en couleurs à
    paliers : agrandies sur un téléphone, elles font des marches d escalier.
-   Ici, chaque tuile est redessinée par la page elle-même :
+   Ici, chaque trame est redessinée par la page elle-même :
 
-     1. on demande à GeoMet l image à sa résolution NATIVE (1 px = 1 km),
-        avec une marge autour pour que les bords se raccordent ;
+     1. on demande à GeoMet UNE image (pluie) et UNE image (neige) pour
+        toute la vue élargie, à la résolution native (1 px = 1 km) ou à
+        celle de l écran si elle est plus grossière ;
      2. on lit chaque pixel et on retrouve son PALIER (0 à 13) dans la
-        palette officielle, pluie et neige ensemble ;
-     3. on interpole les PALIERS (bicubique, Catmull-Rom) à la résolution
-        de l écran, Retina compris, puis on colore : entre deux paliers la
-        couleur glisse de l un à l autre, comme dans le dégradé continu
-        de GeoMet, et la lisière s estompe vers le vide.
+        palette officielle, pluie et neige ensemble (le plus fort gagne) ;
+     3. on adoucit, on interpole les PALIERS (bicubique, Catmull-Rom) à la
+        résolution de l écran, Retina compris, puis on colore : entre deux
+        paliers la couleur glisse de l un à l autre, comme dans le dégradé
+        continu de GeoMet, et la lisière s estompe vers le vide.
 
-   Interpoler les paliers avant de colorer donne des contours ronds et des
-   teintes qui restent sur l échelle de la légende. C est le même principe
-   que la prévision (prevision.js), avec un dégradé au lieu de marches.
+   Pourquoi une image par trame et non des tuiles (2026-12-29, après-midi) :
+   en tuiles, une trame coûtait 30 requêtes sur le cellulaire, une tuile
+   qui échouait restait vide, et la boucle attendait à chaque image. Ici,
+   une trame coûte deux requêtes, et l image vient d un bloc.
 
    GeoMet autorise la lecture des pixels (Access-Control-Allow-Origin: *,
    vérifié le 2026-12-29). Si un navigateur refuse quand même, la page
@@ -25,11 +27,12 @@ window.LISSAGE = (function () {
   'use strict';
 
   var EC_URL = 'https://geo.weather.gc.ca/geomet';
-  var MARGE  = 3;        /* cellules de marge autour de la tuile (bicubique) */
-  var N_MIN  = 8;        /* cellules par tuile au minimum */
-  var N_MAX  = 256;      /* au-delà, l écran ne montre plus le détail */
+  var MARGE  = 3;        /* cellules de marge autour de l image (bicubique) */
+  var DEBORD = 0.25;     /* la scène déborde de la vue de 25 % de chaque côté */
+  var SRC_MAX = 1400;    /* pixels demandés au plus par côté */
+  var OUT_MAX = 1.4e6;   /* pixels dessinés au plus par trame */
   var DELAI  = 20000;    /* ms avant d abandonner une image */
-  var CACHE_MAX = 420;   /* tuiles décodées gardées en mémoire (quelques Mo) */
+  var CACHE_MAX = 48;    /* trames décodées gardées en mémoire */
   var ALPHA  = 255;
   var BORD   = -0.55;    /* palier interpolé sous lequel il n y a rien */
 
@@ -43,12 +46,12 @@ window.LISSAGE = (function () {
   var panne = false;           /* vrai si la lecture des pixels est refusée */
   var surPanne = null;
   /* Plafonné à 2 : au-delà, l oeil ne voit plus la différence sur un
-     dégradé, et le dessin coûte 2,25 fois plus (mesuré : 42 ms par tuile
-     à 3, sur un portable, le 2026-12-29). */
+     dégradé, et le dessin coûte 2,25 fois plus (mesuré le 2026-12-29). */
   var dpr = Math.max(1, Math.min(2, Math.round((window.devicePixelRatio || 1) * 2) / 2));
+  var stats = { trames: 0, ms: 0, reseau: 0, echecs: 0 };
 
   /* ------------------------------------------------------------------
-     Cache des paliers décodés : clé = image + tuile
+     Cache : clé = image + géométrie de la scène
      ------------------------------------------------------------------ */
   var cache = {}, cacheCles = [];
   function cacheLire(k) { return cache[k] || null; }
@@ -56,8 +59,7 @@ window.LISSAGE = (function () {
     if (!cache[k]) {
       cacheCles.push(k);
       if (cacheCles.length > CACHE_MAX) {
-        var vieux = cacheCles.splice(0, 60);
-        vieux.forEach(function (c) { delete cache[c]; });
+        cacheCles.splice(0, 12).forEach(function (c) { delete cache[c]; });
       }
     }
     cache[k] = v;
@@ -65,7 +67,7 @@ window.LISSAGE = (function () {
   function viderCache() { cache = {}; cacheCles = []; }
 
   /* ------------------------------------------------------------------
-     Couleur -> palier. Les tuiles ne portent que les couleurs de la
+     Couleur -> palier. Les images ne portent que les couleurs de la
      palette (vérifié), mais on prend la plus proche par prudence.
      ------------------------------------------------------------------ */
   var memoCouleur = {};
@@ -85,9 +87,10 @@ window.LISSAGE = (function () {
   }
 
   /* ------------------------------------------------------------------
-     Chargement d une image WMS lisible par le canevas
+     Chargement d une image WMS lisible par le canevas, un nouvel essai
+     en cas d échec (le cellulaire perd des requêtes)
      ------------------------------------------------------------------ */
-  function chargerImage(url) {
+  function chargerImage(url, essai) {
     return new Promise(function (ok, ko) {
       var img = new Image();
       var fini = false;
@@ -99,27 +102,58 @@ window.LISSAGE = (function () {
       img.onload = function () { if (fini) return; fini = true; clearTimeout(t); ok(img); };
       img.onerror = function () { if (fini) return; fini = true; clearTimeout(t); ko(new Error('image')); };
       img.src = url;
+    }).catch(function (e) {
+      stats.echecs++;
+      if (essai) throw e;
+      return new Promise(function (r) { setTimeout(r, 800); })
+        .then(function () { return chargerImage(url, 1); });
     });
   }
 
-  function urlWms(layer, style, bbox, taille, iso) {
+  function urlWms(layer, style, bbox, w, h, iso) {
     return EC_URL + '?service=WMS&version=1.3.0&request=GetMap' +
       '&layers=' + layer + '&styles=' + style +
       '&crs=EPSG:3857&bbox=' + bbox.join(',') +
-      '&width=' + taille + '&height=' + taille +
+      '&width=' + w + '&height=' + h +
       '&format=image/png&transparent=true&TIME=' + encodeURIComponent(iso);
   }
 
   /* Lit les pixels d une image et rend le tableau des paliers. */
-  function decoder(img, taille) {
+  function decoder(img, w, h) {
     var cv = document.createElement('canvas');
-    cv.width = taille; cv.height = taille;
+    cv.width = w; cv.height = h;
     var ctx = cv.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(img, 0, 0, taille, taille);
-    var px = ctx.getImageData(0, 0, taille, taille).data;   /* peut lever si tainted */
-    var out = new Int8Array(taille * taille);
+    ctx.drawImage(img, 0, 0, w, h);
+    var px = ctx.getImageData(0, 0, w, h).data;   /* peut lever si tainted */
+    var out = new Int8Array(w * h);
     for (var i = 0, o = 0; i < out.length; i++, o += 4) {
       out[i] = px[o + 3] < 100 ? -1 : palier(px[o], px[o + 1], px[o + 2]);
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------------
+     Adoucissement 3 x 3 (binomial, séparable) des paliers avant
+     l interpolation : il arrondit les coins des cellules de 1 km sans
+     déplacer les lisières.
+     ------------------------------------------------------------------ */
+  function adoucir(src, W, H) {
+    var tmp = new Float32Array(W * H), out = new Float32Array(W * H);
+    var x, y, i, r;
+    for (y = 0; y < H; y++) {
+      r = y * W;
+      tmp[r] = src[r]; tmp[r + W - 1] = src[r + W - 1];
+      for (x = 1; x < W - 1; x++) {
+        i = r + x;
+        tmp[i] = (src[i - 1] + 2 * src[i] + src[i + 1]) * 0.25;
+      }
+    }
+    for (x = 0; x < W; x++) {
+      out[x] = tmp[x]; out[(H - 1) * W + x] = tmp[(H - 1) * W + x];
+      for (y = 1; y < H - 1; y++) {
+        i = y * W + x;
+        out[i] = (tmp[i - W] + 2 * tmp[i] + tmp[i + W]) * 0.25;
+      }
     }
     return out;
   }
@@ -128,88 +162,59 @@ window.LISSAGE = (function () {
      Interpolation bicubique des paliers, puis coloration
      ------------------------------------------------------------------ */
   function poidsCatmull(t) {
-    /* poids des 4 voisins (-1, 0, 1, 2) pour une fraction t */
     var t2 = t * t, t3 = t2 * t;
-    return [
-      -0.5 * t3 + t2 - 0.5 * t,
-      1.5 * t3 - 2.5 * t2 + 1,
-      -1.5 * t3 + 2 * t2 + 0.5 * t,
-      0.5 * t3 - 0.5 * t2
-    ];
+    return [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1,
+            -1.5 * t3 + 2 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2];
   }
-
-  var stats = { tuiles: 0, ms: 0, reseau: 0 };
-  function peindre(tile, paliers, S, N, OUT) {
-    var t0 = performance.now();
-    peindreBrut(tile, paliers, S, N, OUT);
-    stats.tuiles++; stats.ms += performance.now() - t0;
-  }
-  /* Un adoucissement 3 x 3 (binomial, séparable) des paliers avant
-     l interpolation : il arrondit les coins des cellules de 1 km sans
-     déplacer les lisières. Sur une cellule isolée, le pic baisse d un
-     quart de palier, ce que l échelle ne montre pas. */
-  function adoucir(src, S) {
-    var tmp = new Float32Array(S * S), out = new Float32Array(S * S);
-    var x, y, i;
-    for (y = 0; y < S; y++) {
-      var r = y * S;
-      tmp[r] = src[r]; tmp[r + S - 1] = src[r + S - 1];
-      for (x = 1; x < S - 1; x++) {
-        i = r + x;
-        tmp[i] = (src[i - 1] + 2 * src[i] + src[i + 1]) * 0.25;
-      }
-    }
-    for (x = 0; x < S; x++) {
-      out[x] = tmp[x]; out[(S - 1) * S + x] = tmp[(S - 1) * S + x];
-      for (y = 1; y < S - 1; y++) {
-        i = y * S + x;
-        out[i] = (tmp[i - S] + 2 * tmp[i] + tmp[i + S]) * 0.25;
-      }
-    }
-    return out;
-  }
-
-  function peindreBrut(tile, brut, S, N, OUT) {
-    var paliers = adoucir(brut, S);
-    var ctx = tile.getContext('2d');
-    var img = ctx.createImageData(OUT, OUT);
-    var px = img.data;
-    var ech = N / OUT;
-
-    /* indices et poids précalculés par colonne */
+  function tableaux(OUT, N) {
     var ix = new Int32Array(OUT), wx = new Float32Array(OUT * 4);
-    var iy = new Int32Array(OUT), wy = new Float32Array(OUT * 4);
+    var ech = N / OUT;
     for (var o = 0; o < OUT; o++) {
       var s = MARGE + (o + 0.5) * ech - 0.5;
-      var f = Math.floor(s), t = s - f;
-      var w = poidsCatmull(t);
-      ix[o] = f - 1; iy[o] = f - 1;
+      var f = Math.floor(s), w = poidsCatmull(s - f);
+      ix[o] = f - 1;
       wx[o * 4] = w[0]; wx[o * 4 + 1] = w[1]; wx[o * 4 + 2] = w[2]; wx[o * 4 + 3] = w[3];
-      wy[o * 4] = w[0]; wy[o * 4 + 1] = w[1]; wy[o * 4 + 2] = w[2]; wy[o * 4 + 3] = w[3];
     }
+    return { i: ix, w: wx };
+  }
 
-    var p = 0;
-    for (var y = 0; y < OUT; y++) {
-      var y0 = iy[y], ya = wy[y * 4], yb = wy[y * 4 + 1], yc = wy[y * 4 + 2], yd = wy[y * 4 + 3];
-      var r0 = y0 * S, r1 = r0 + S, r2 = r1 + S, r3 = r2 + S;
-      for (var x = 0; x < OUT; x++, p += 4) {
-        var x0 = ix[x], x4 = x * 4;
-        var xa = wx[x4], xb = wx[x4 + 1], xc = wx[x4 + 2], xd = wx[x4 + 3];
-        var v =
-          ya * (xa * paliers[r0 + x0] + xb * paliers[r0 + x0 + 1] + xc * paliers[r0 + x0 + 2] + xd * paliers[r0 + x0 + 3]) +
-          yb * (xa * paliers[r1 + x0] + xb * paliers[r1 + x0 + 1] + xc * paliers[r1 + x0 + 2] + xd * paliers[r1 + x0 + 3]) +
-          yc * (xa * paliers[r2 + x0] + xb * paliers[r2 + x0 + 1] + xc * paliers[r2 + x0 + 2] + xd * paliers[r2 + x0 + 3]) +
-          yd * (xa * paliers[r3 + x0] + xb * paliers[r3 + x0 + 1] + xc * paliers[r3 + x0 + 2] + xd * paliers[r3 + x0 + 3]);
+  /* g : géométrie (SW, SH = taille source avec marges ; NW, NH = sans
+     marges ; OW, OH = taille dessinée). Rend un canevas. */
+  function peindre(brut, g) {
+    var t0 = performance.now();
+    var paliers = adoucir(brut, g.SW, g.SH);
+    var cv = document.createElement('canvas');
+    cv.width = g.OW; cv.height = g.OH;
+    var ctx = cv.getContext('2d');
+    var img = ctx.createImageData(g.OW, g.OH);
+    var px = img.data;
+    var X = tableaux(g.OW, g.NW), Y = tableaux(g.OH, g.NH);
+    var S = g.SW, OW = g.OW, p = 0, x, y, x4;
+
+    /* bicubique séparable : d abord chaque ligne source est rééchantillonnée
+       en largeur (4 prises), puis chaque pixel de sortie mêle 4 lignes.
+       Quatre fois moins de calcul que les 16 prises directes. */
+    var lignes = new Float32Array(g.SH * OW);
+    for (y = 0; y < g.SH; y++) {
+      var rs = y * S, rl = y * OW;
+      for (x = 0; x < OW; x++) {
+        var sx = rs + X.i[x]; x4 = x * 4;
+        lignes[rl + x] = X.w[x4] * paliers[sx] + X.w[x4 + 1] * paliers[sx + 1] +
+                         X.w[x4 + 2] * paliers[sx + 2] + X.w[x4 + 3] * paliers[sx + 3];
+      }
+    }
+    for (y = 0; y < g.OH; y++) {
+      var y0 = Y.i[y], ya = Y.w[y * 4], yb = Y.w[y * 4 + 1], yc = Y.w[y * 4 + 2], yd = Y.w[y * 4 + 3];
+      var l0 = y0 * OW, l1 = l0 + OW, l2 = l1 + OW, l3 = l2 + OW;
+      for (x = 0; x < OW; x++, p += 4) {
+        var v = ya * lignes[l0 + x] + yb * lignes[l1 + x] + yc * lignes[l2 + x] + yd * lignes[l3 + x];
         if (v <= BORD) continue;                /* alpha reste à 0 */
         if (v < 0) {
-          /* lisière : la couleur la plus faible, qui s estompe vers le vide */
           px[p] = PAL[0][0]; px[p + 1] = PAL[0][1]; px[p + 2] = PAL[0][2];
           px[p + 3] = (ALPHA * (v - BORD) / -BORD) | 0;
           continue;
         }
         if (v >= 13) { px[p] = PAL[13][0]; px[p + 1] = PAL[13][1]; px[p + 2] = PAL[13][2]; px[p + 3] = ALPHA; continue; }
-        /* entre deux paliers, la couleur glisse de l un à l autre : c est le
-           dégradé continu de GeoMet (style 14colors), sans ses blocs */
         var c = v | 0, f = v - c, c0 = PAL[c], c1 = PAL[c + 1];
         px[p]     = (c0[0] + (c1[0] - c0[0]) * f) | 0;
         px[p + 1] = (c0[1] + (c1[1] - c0[1]) * f) | 0;
@@ -218,79 +223,41 @@ window.LISSAGE = (function () {
       }
     }
     ctx.putImageData(img, 0, 0);
+    stats.trames++; stats.ms += performance.now() - t0;
+    return cv;
   }
 
   /* ------------------------------------------------------------------
-     La couche Leaflet
+     Géométrie d une scène : la vue élargie, en mètres EPSG:3857
      ------------------------------------------------------------------ */
-  var Couche = L.GridLayer.extend({
-    initialize: function (iso, options) {
-      this._iso = iso;
-      L.setOptions(this, options);
-    },
+  function geometrie(map) {
+    var b = map.getBounds();
+    var taille = map.getSize();
+    var dLat = (b.getNorth() - b.getSouth()) * DEBORD;
+    var dLon = (b.getEast() - b.getWest()) * DEBORD;
+    var sud = Math.max(-85, b.getSouth() - dLat), nord = Math.min(85, b.getNorth() + dLat);
+    var ouest = b.getWest() - dLon, est = b.getEast() + dLon;
+    var P = L.CRS.EPSG3857;
+    var p0 = P.project(L.latLng(sud, ouest)), p1 = P.project(L.latLng(nord, est));
+    var Wm = p1.x - p0.x, Hm = p1.y - p0.y;
+    var latC = (sud + nord) / 2, k = Math.cos(latC * Math.PI / 180) / 1000;
 
-    createTile: function (coords, done) {
-      var tile = document.createElement('canvas');
-      var size = this.getTileSize();
-      var OUT = Math.round(size.x * dpr);
-      tile.width = OUT; tile.height = OUT;
-      tile.style.width = size.x + 'px'; tile.style.height = size.y + 'px';
-      this._dessiner(coords, tile, OUT, done);
-      return tile;
-    },
+    /* dessiné : la scène à l échelle de l écran, plafonnée */
+    var facteur = 1 + 2 * DEBORD;
+    var OW = Math.round(taille.x * facteur * dpr), OH = Math.round(taille.y * facteur * dpr);
+    var trop = Math.sqrt(OW * OH / OUT_MAX);
+    if (trop > 1) { OW = Math.round(OW / trop); OH = Math.round(OH / trop); }
 
-    _dessiner: function (coords, tile, OUT, done) {
-      var self = this;
-      var g = geometrie(this._map, coords);
-      var cle = this._iso + '/' + coords.z + '/' + coords.x + '/' + coords.y;
-
-      var prete = cacheLire(cle);
-      if (prete) {
-        peindre(tile, prete, g.S, g.N, OUT);
-        setTimeout(function () { done(null, tile); }, 0);
-        return;
-      }
-
-      charger(this._iso, g, cle).then(function (r) {
-        if (!self._map) { done(null, tile); return; }
-        if (r.paliers) {
-          peindre(tile, r.paliers, g.S, g.N, OUT);
-          done(null, tile);
-          return;
-        }
-        /* lecture des pixels refusée : on dessine brut, et on le dit une fois */
-        var ctx = tile.getContext('2d');
-        ctx.imageSmoothingEnabled = true;
-        r.images.forEach(function (im) {
-          var k = OUT / g.N, m = MARGE * k;
-          ctx.drawImage(im, -m, -m, g.S * k, g.S * k);
-        });
-        done(null, tile);
-        if (!panne) { panne = true; if (surPanne) surPanne(r.erreur); }
-      }, function (e) {
-        done(e, tile);
-      });
-    }
-  });
-
-  /* Géométrie d une tuile : sa boîte en mètres (EPSG:3857) élargie de la
-     marge, et le nombre de cellules de 1 km qu elle couvre. */
-  function geometrie(map, coords) {
-    var z = coords.z, T = 256;
-    var b = L.latLngBounds(
-      map.unproject(L.point(coords.x * T, coords.y * T), z),
-      map.unproject(L.point((coords.x + 1) * T, (coords.y + 1) * T), z));
-    var nw = L.CRS.EPSG3857.project(b.getNorthWest());
-    var se = L.CRS.EPSG3857.project(b.getSouthEast());
-    var W = se.x - nw.x;
-    var latC = (b.getNorth() + b.getSouth()) / 2;
-    var N = Math.round(W * Math.cos(latC * Math.PI / 180) / 1000);
-    N = Math.max(N_MIN, Math.min(N_MAX, N));
-    var S = N + 2 * MARGE;
-    var cell = W / N;
+    /* source : une cellule de 1 km par pixel, mais jamais plus que l écran */
+    var NW = Math.max(8, Math.min(SRC_MAX, OW, Math.round(Wm * k)));
+    var NH = Math.max(8, Math.min(SRC_MAX, OH, Math.round(Hm * k)));
+    var cx = Wm / NW, cy = Hm / NH;
+    var bbox = [p0.x - MARGE * cx, p0.y - MARGE * cy, p1.x + MARGE * cx, p1.y + MARGE * cy];
     return {
-      N: N, S: S,
-      bbox: [nw.x - MARGE * cell, se.y - MARGE * cell, se.x + MARGE * cell, nw.y + MARGE * cell]
+      zoom: map.getZoom(),
+      bornes: L.latLngBounds(L.latLng(sud, ouest), L.latLng(nord, est)),
+      bbox: bbox, NW: NW, NH: NH, SW: NW + 2 * MARGE, SH: NH + 2 * MARGE, OW: OW, OH: OH,
+      cle: [bbox[0] | 0, bbox[1] | 0, bbox[2] | 0, bbox[3] | 0, NW, NH, OW, OH].join('/')
     };
   }
 
@@ -298,10 +265,13 @@ window.LISSAGE = (function () {
      si le canevas refuse la lecture, { images, erreur } ; rejette si rien
      n est arrivé. Deux demandes identiques en vol partagent la même. */
   var enVol = {};
-  function charger(iso, g, cle) {
+  function charger(iso, g) {
+    var cle = iso + '|' + g.cle;
+    var pret = cacheLire(cle);
+    if (pret) return Promise.resolve(pret);
     if (enVol[cle]) return enVol[cle];
-    var uR = urlWms('RADAR_1KM_RRAI', 'Radar-Rain_Dis-14colors', g.bbox, g.S, iso);
-    var uS = urlWms('RADAR_1KM_RSNO', 'Radar-Snow_Dis-14colors', g.bbox, g.S, iso);
+    var uR = urlWms('RADAR_1KM_RRAI', 'Radar-Rain_Dis-14colors', g.bbox, g.SW, g.SH, iso);
+    var uS = urlWms('RADAR_1KM_RSNO', 'Radar-Snow_Dis-14colors', g.bbox, g.SW, g.SH, iso);
     var attrape = function (e) { return { erreur: e }; };
     var p = Promise.all([chargerImage(uR).catch(attrape), chargerImage(uS).catch(attrape)])
       .then(function (res) {
@@ -309,17 +279,18 @@ window.LISSAGE = (function () {
         if (!imgs.length) throw new Error('radar injoignable');
         var paliers;
         try {
-          paliers = decoder(imgs[0], g.S);
+          paliers = decoder(imgs[0], g.SW, g.SH);
           if (imgs.length > 1) {
-            var sn = decoder(imgs[1], g.S);
+            var sn = decoder(imgs[1], g.SW, g.SH);
             for (var i = 0; i < paliers.length; i++) if (sn[i] > paliers[i]) paliers[i] = sn[i];
           }
         } catch (e) {
           return { images: imgs, erreur: e };
         }
-        cacheEcrire(cle, paliers);
         stats.reseau++;
-        return { paliers: paliers };
+        var r = { paliers: paliers, dessin: null };
+        cacheEcrire(cle, r);
+        return r;
       });
     enVol[cle] = p;
     p.then(function () { delete enVol[cle]; }, function () { delete enVol[cle]; });
@@ -327,48 +298,128 @@ window.LISSAGE = (function () {
   }
 
   /* ------------------------------------------------------------------
-     Préchauffage : décoder d avance toutes les images de la boucle pour
-     la vue courante, trois tuiles à la fois, pour que la première passe
-     ne s arrête plus à chaque image. Un nouvel appel annule le précédent.
+     La couche Leaflet : une trame = une image qui couvre la vue élargie,
+     redessinée quand la vue en sort ou change de niveau de zoom.
+     L interface est celle qu app.js attend : setOpacity, bringToFront,
+     _loaded, événement « load ».
      ------------------------------------------------------------------ */
-  var generation = 0;
-  function prechauffer(map, isos, zoomMax) {
-    if (panne || !map || !isos || !isos.length) return;
-    var gen = ++generation;
-    var z = Math.min(Math.round(map.getZoom()), zoomMax || 11);
-    var b = map.getBounds();
-    var p0 = map.project(b.getNorthWest(), z).divideBy(256).floor();
-    var p1 = map.project(b.getSouthEast(), z).divideBy(256).floor();
-    var taches = [];
-    isos.forEach(function (iso) {
-      for (var y = p0.y; y <= p1.y; y++) {
-        for (var x = p0.x; x <= p1.x; x++) {
-          var cle = iso + '/' + z + '/' + x + '/' + y;
-          if (!cacheLire(cle)) taches.push({ iso: iso, coords: { x: x, y: y, z: z }, cle: cle });
+  var Scene = L.Layer.extend({
+    initialize: function (iso, options) {
+      this._iso = iso;
+      this._loaded = false;
+      this._opacite = 0;
+      this._overlay = null;
+      this._g = null;
+      this._minuteur = null;
+      L.setOptions(this, options);
+    },
+
+    onAdd: function (map) {
+      this._map = map;
+      this._rendre();
+    },
+
+    onRemove: function () {
+      clearTimeout(this._minuteur);
+      this._gen = (this._gen || 0) + 1;
+      if (this._overlay) { this._map.removeLayer(this._overlay); this._overlay = null; }
+      this._map = null;
+    },
+
+    getEvents: function () {
+      return { moveend: this._verifier, zoomend: this._verifier };
+    },
+
+    setOpacity: function (o) {
+      this._opacite = o;
+      if (this._overlay) this._overlay.setOpacity(o);
+      return this;
+    },
+
+    bringToFront: function () {
+      if (this._overlay) this._overlay.bringToFront();
+      return this;
+    },
+
+    /* la vue doit tenir dans la scène, au même niveau de zoom (à un cran près) */
+    _verifier: function () {
+      var self = this;
+      clearTimeout(this._minuteur);
+      this._minuteur = setTimeout(function () {
+        if (!self._map) return;
+        var g = self._g;
+        if (g && g.bornes.contains(self._map.getBounds()) &&
+            Math.abs(self._map.getZoom() - g.zoom) < 1) return;
+        self._rendre();
+      }, 250);
+    },
+
+    _rendre: function () {
+      var self = this, map = this._map;
+      if (!map) return;
+      var g = geometrie(map);
+      var gen = this._gen = (this._gen || 0) + 1;
+      charger(this._iso, g).then(function (r) {
+        if (!self._map || gen !== self._gen) return;
+        var dessin;
+        if (r.paliers) {
+          if (!r.dessin) r.dessin = peindre(r.paliers, g).toDataURL('image/png');
+          dessin = r.dessin;
+        } else {
+          /* lecture des pixels refusée : on montre l image brute, et on le dit une fois */
+          dessin = r.images[0].src;
+          if (!panne) { panne = true; if (surPanne) surPanne(r.erreur); }
         }
-      }
-    });
-    if (taches.length > 900) taches.length = 900;    /* une vue immense ne vide pas la batterie */
-    var i = 0;
-    function suivant() {
-      if (gen !== generation || i >= taches.length) return;
-      var t = taches[i++];
-      charger(t.iso, geometrie(map, t.coords), t.cle).then(suivant, suivant);
+        var neuf = L.imageOverlay(dessin, g.bornes, {
+          opacity: self._opacite, pane: self.options.pane, interactive: false,
+          className: self.options.className
+        });
+        neuf.once('load', function () {
+          if (!self._map || gen !== self._gen) { map.removeLayer(neuf); return; }
+          if (self._overlay) map.removeLayer(self._overlay);
+          self._overlay = neuf;
+          self._g = g;
+          neuf.setOpacity(self._opacite);
+          if (!self._loaded) { self._loaded = true; self.fire('load'); }
+        });
+        neuf.once('error', function () {
+          map.removeLayer(neuf);
+          if (!self._loaded) { self._loaded = true; self.fire('load'); }
+        });
+        neuf.addTo(map);
+      }, function () {
+        if (!self._map || gen !== self._gen) return;
+        /* rien n est arrivé : on le dit, la boucle n attendra pas pour rien */
+        if (!self._loaded) { self._loaded = true; self.fire('load'); }
+      });
     }
-    suivant(); suivant(); suivant();
-  }
-  function arreterPrechauffage() { generation++; }
+  });
 
   function couche(iso, options) {
-    return new Couche(iso, L.extend({
-      tileSize: 256,
-      maxNativeZoom: 11,
-      keepBuffer: 0,
-      updateWhenIdle: true,
-      updateWhenZooming: false,
-      opacity: 0
-    }, options || {}));
+    return new Scene(iso, L.extend({ pane: 'radarPane', className: 'radar-tiles' }, options || {}));
   }
+
+  /* ------------------------------------------------------------------
+     Préchauffage : charger d avance toutes les trames de la boucle pour
+     la vue courante, deux à la fois. Un nouvel appel annule le précédent.
+     ------------------------------------------------------------------ */
+  var generation = 0;
+  function prechauffer(map, isos) {
+    if (panne || !map || !isos || !isos.length) return;
+    var gen = ++generation;
+    var g = geometrie(map);
+    var i = 0;
+    function suivant() {
+      if (gen !== generation || i >= isos.length) return;
+      var iso = isos[i++];
+      charger(iso, g).then(function (r) {
+        if (gen === generation && r.paliers && !r.dessin) r.dessin = peindre(r.paliers, g).toDataURL('image/png');
+        suivant();
+      }, suivant);
+    }
+    suivant(); suivant();
+  }
+  function arreterPrechauffage() { generation++; }
 
   return {
     couche: couche,

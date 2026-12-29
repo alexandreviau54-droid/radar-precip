@@ -20,7 +20,8 @@ window.PREVISION = (function () {
   var NLAT   = 13;      /* points nord-sud */
   var NLON   = 17;      /* points est-ouest */
   var HEURES = 13;      /* heures demandées, la 1re étant l'heure courante */
-  var FIN    = 6;       /* facteur d'affinage avant coloration */
+  var FIN    = 16;      /* facteur d'affinage avant coloration (6 faisait
+                           des marches visibles en dézoomant, 2026-12-29) */
 
   /* Palette officielle d'Environnement Canada, la même que le radar, pour
      que l'oeil lise la prévision sur la même échelle que l'observation. */
@@ -41,6 +42,21 @@ window.PREVISION = (function () {
     for (var i = 0; i < seuils.length; i++) if (valeur >= seuils[i]) r = i;
     return r;
   }
+
+  /* Rang fractionnaire : position entre deux seuils, en échelle
+     logarithmique (les seuils sont à peu près géométriques). Sous le
+     premier seuil, de -1 (rien) à 0 : sert à estomper la lisière. */
+  function rangFin(valeur, seuils) {
+    if (!(valeur > 0)) return -1;
+    var r = rang(valeur, seuils);
+    if (r < 0) return -1 + valeur / seuils[0];
+    if (r >= seuils.length - 1) return seuils.length - 1;
+    var a = Math.log(seuils[r]), b = Math.log(seuils[r + 1]);
+    return r + (Math.log(valeur) - a) / (b - a);
+  }
+  var PAL = COULEURS.map(function (hex) {
+    return [parseInt(hex.substr(1, 2), 16), parseInt(hex.substr(3, 2), 16), parseInt(hex.substr(5, 2), 16)];
+  });
 
   /* ------------------------------------------------------------------
      Chargement : un seul appel pour toute la grille et toutes les heures
@@ -82,6 +98,14 @@ window.PREVISION = (function () {
     }
 
     return requete(hrdps)
+      .catch(function (e) {
+        /* un point hors du domaine HRDPS fait refuser toute la grille
+           (400 « No data is available for this location », vu le 2026-12-29
+           en dezoomant sur l Atlantique) : on reprend sans le modele */
+        if (!hrdps) throw e;
+        hrdps = false;
+        return requete(false);
+      })
       .then(function (j) {
         var d = assembler(j, lat0, lat1, lon0, lon1, hrdps ? 'HRDPS' : 'Open-Meteo');
         /* hors couverture, le modèle renvoie du vide : on reprend sans lui */
@@ -152,15 +176,21 @@ window.PREVISION = (function () {
         var vp = bilin(cp[a], cp[b], cp[c], cp[e], tx, ty);
         var vn = bilin(cn[a], cn[b], cn[c], cn[e], tx, ty);
 
-        var rp = rang(vp, SEUILS_PLUIE), rn = rang(vn, SEUILS_NEIGE);
-        var r = Math.max(rp, rn);
+        var r = Math.max(rangFin(vp, SEUILS_PLUIE), rangFin(vn, SEUILS_NEIGE));
         /* ligne du bas de l'image = latitude du nord : on retourne */
         var o = ((H - 1 - y) * W + x) * 4;
-        if (r < 0) { px[o + 3] = 0; continue; }
-        var hex = COULEURS[r];
-        px[o]     = parseInt(hex.substr(1, 2), 16);
-        px[o + 1] = parseInt(hex.substr(3, 2), 16);
-        px[o + 2] = parseInt(hex.substr(5, 2), 16);
+        if (r <= -0.5) { px[o + 3] = 0; continue; }
+        if (r < 0) {
+          /* lisière : la couleur la plus faible qui s'estompe vers le vide */
+          px[o] = PAL[0][0]; px[o + 1] = PAL[0][1]; px[o + 2] = PAL[0][2];
+          px[o + 3] = (230 * (r + 0.5) * 2) | 0;
+          continue;
+        }
+        /* entre deux paliers la couleur glisse, comme pour le radar */
+        var c = Math.min(12, r | 0), f = Math.min(1, r - c), c0 = PAL[c], c1 = PAL[c + 1];
+        px[o]     = (c0[0] + (c1[0] - c0[0]) * f) | 0;
+        px[o + 1] = (c0[1] + (c1[1] - c0[1]) * f) | 0;
+        px[o + 2] = (c0[2] + (c1[2] - c0[2]) * f) | 0;
         px[o + 3] = 230;
       }
     }

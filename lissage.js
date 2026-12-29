@@ -241,61 +241,123 @@ window.LISSAGE = (function () {
 
     _dessiner: function (coords, tile, OUT, done) {
       var self = this;
-      var b = this._tileCoordsToBounds(coords);
-      var nw = L.CRS.EPSG3857.project(b.getNorthWest());
-      var se = L.CRS.EPSG3857.project(b.getSouthEast());
-      var W = se.x - nw.x;
-      var latC = (b.getNorth() + b.getSouth()) / 2;
-      /* nombre de cellules de 1 km (au sol) que couvre la tuile */
-      var N = Math.round(W * Math.cos(latC * Math.PI / 180) / 1000);
-      N = Math.max(N_MIN, Math.min(N_MAX, N));
-      var S = N + 2 * MARGE;
-      var cell = W / N;
-      var bbox = [nw.x - MARGE * cell, se.y - MARGE * cell, se.x + MARGE * cell, nw.y + MARGE * cell];
+      var g = geometrie(this._map, coords);
       var cle = this._iso + '/' + coords.z + '/' + coords.x + '/' + coords.y;
 
       var prete = cacheLire(cle);
       if (prete) {
-        peindre(tile, prete, S, N, OUT);
+        peindre(tile, prete, g.S, g.N, OUT);
         setTimeout(function () { done(null, tile); }, 0);
         return;
       }
 
-      var uR = urlWms('RADAR_1KM_RRAI', 'Radar-Rain_Dis-14colors', bbox, S, this._iso);
-      var uS = urlWms('RADAR_1KM_RSNO', 'Radar-Snow_Dis-14colors', bbox, S, this._iso);
-      var attrape = function (e) { return { erreur: e }; };
-
-      Promise.all([chargerImage(uR).catch(attrape), chargerImage(uS).catch(attrape)])
-        .then(function (res) {
-          if (!self._map) { done(null, tile); return; }
-          var imgs = res.filter(function (r) { return !(r && r.erreur); });
-          if (!imgs.length) { done(new Error('radar injoignable'), tile); return; }
-          var paliers;
-          try {
-            paliers = decoder(imgs[0], S);
-            if (imgs.length > 1) {
-              var sn = decoder(imgs[1], S);
-              for (var i = 0; i < paliers.length; i++) if (sn[i] > paliers[i]) paliers[i] = sn[i];
-            }
-          } catch (e) {
-            /* lecture des pixels refusée : on dessine brut, et on le dit une fois */
-            var ctx = tile.getContext('2d');
-            ctx.imageSmoothingEnabled = true;
-            imgs.forEach(function (im) {
-              var k = OUT / N, m = MARGE * k;
-              ctx.drawImage(im, -m, -m, S * k, S * k);
-            });
-            done(null, tile);
-            if (!panne) { panne = true; if (surPanne) surPanne(e); }
-            return;
-          }
-          cacheEcrire(cle, paliers);
-          stats.reseau++;
-          peindre(tile, paliers, S, N, OUT);
+      charger(this._iso, g, cle).then(function (r) {
+        if (!self._map) { done(null, tile); return; }
+        if (r.paliers) {
+          peindre(tile, r.paliers, g.S, g.N, OUT);
           done(null, tile);
+          return;
+        }
+        /* lecture des pixels refusée : on dessine brut, et on le dit une fois */
+        var ctx = tile.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        r.images.forEach(function (im) {
+          var k = OUT / g.N, m = MARGE * k;
+          ctx.drawImage(im, -m, -m, g.S * k, g.S * k);
         });
+        done(null, tile);
+        if (!panne) { panne = true; if (surPanne) surPanne(r.erreur); }
+      }, function (e) {
+        done(e, tile);
+      });
     }
   });
+
+  /* Géométrie d une tuile : sa boîte en mètres (EPSG:3857) élargie de la
+     marge, et le nombre de cellules de 1 km qu elle couvre. */
+  function geometrie(map, coords) {
+    var z = coords.z, T = 256;
+    var b = L.latLngBounds(
+      map.unproject(L.point(coords.x * T, coords.y * T), z),
+      map.unproject(L.point((coords.x + 1) * T, (coords.y + 1) * T), z));
+    var nw = L.CRS.EPSG3857.project(b.getNorthWest());
+    var se = L.CRS.EPSG3857.project(b.getSouthEast());
+    var W = se.x - nw.x;
+    var latC = (b.getNorth() + b.getSouth()) / 2;
+    var N = Math.round(W * Math.cos(latC * Math.PI / 180) / 1000);
+    N = Math.max(N_MIN, Math.min(N_MAX, N));
+    var S = N + 2 * MARGE;
+    var cell = W / N;
+    return {
+      N: N, S: S,
+      bbox: [nw.x - MARGE * cell, se.y - MARGE * cell, se.x + MARGE * cell, nw.y + MARGE * cell]
+    };
+  }
+
+  /* Charge pluie et neige, décode, met en cache. Rend { paliers } ; ou,
+     si le canevas refuse la lecture, { images, erreur } ; rejette si rien
+     n est arrivé. Deux demandes identiques en vol partagent la même. */
+  var enVol = {};
+  function charger(iso, g, cle) {
+    if (enVol[cle]) return enVol[cle];
+    var uR = urlWms('RADAR_1KM_RRAI', 'Radar-Rain_Dis-14colors', g.bbox, g.S, iso);
+    var uS = urlWms('RADAR_1KM_RSNO', 'Radar-Snow_Dis-14colors', g.bbox, g.S, iso);
+    var attrape = function (e) { return { erreur: e }; };
+    var p = Promise.all([chargerImage(uR).catch(attrape), chargerImage(uS).catch(attrape)])
+      .then(function (res) {
+        var imgs = res.filter(function (r) { return !(r && r.erreur); });
+        if (!imgs.length) throw new Error('radar injoignable');
+        var paliers;
+        try {
+          paliers = decoder(imgs[0], g.S);
+          if (imgs.length > 1) {
+            var sn = decoder(imgs[1], g.S);
+            for (var i = 0; i < paliers.length; i++) if (sn[i] > paliers[i]) paliers[i] = sn[i];
+          }
+        } catch (e) {
+          return { images: imgs, erreur: e };
+        }
+        cacheEcrire(cle, paliers);
+        stats.reseau++;
+        return { paliers: paliers };
+      });
+    enVol[cle] = p;
+    p.then(function () { delete enVol[cle]; }, function () { delete enVol[cle]; });
+    return p;
+  }
+
+  /* ------------------------------------------------------------------
+     Préchauffage : décoder d avance toutes les images de la boucle pour
+     la vue courante, trois tuiles à la fois, pour que la première passe
+     ne s arrête plus à chaque image. Un nouvel appel annule le précédent.
+     ------------------------------------------------------------------ */
+  var generation = 0;
+  function prechauffer(map, isos, zoomMax) {
+    if (panne || !map || !isos || !isos.length) return;
+    var gen = ++generation;
+    var z = Math.min(Math.round(map.getZoom()), zoomMax || 11);
+    var b = map.getBounds();
+    var p0 = map.project(b.getNorthWest(), z).divideBy(256).floor();
+    var p1 = map.project(b.getSouthEast(), z).divideBy(256).floor();
+    var taches = [];
+    isos.forEach(function (iso) {
+      for (var y = p0.y; y <= p1.y; y++) {
+        for (var x = p0.x; x <= p1.x; x++) {
+          var cle = iso + '/' + z + '/' + x + '/' + y;
+          if (!cacheLire(cle)) taches.push({ iso: iso, coords: { x: x, y: y, z: z }, cle: cle });
+        }
+      }
+    });
+    if (taches.length > 900) taches.length = 900;    /* une vue immense ne vide pas la batterie */
+    var i = 0;
+    function suivant() {
+      if (gen !== generation || i >= taches.length) return;
+      var t = taches[i++];
+      charger(t.iso, geometrie(map, t.coords), t.cle).then(suivant, suivant);
+    }
+    suivant(); suivant(); suivant();
+  }
+  function arreterPrechauffage() { generation++; }
 
   function couche(iso, options) {
     return new Couche(iso, L.extend({
@@ -313,6 +375,8 @@ window.LISSAGE = (function () {
     disponible: function () { return !panne && typeof Promise === 'function'; },
     surPanne: function (fn) { surPanne = fn; },
     viderCache: viderCache,
+    prechauffer: prechauffer,
+    arreterPrechauffage: arreterPrechauffage,
     stats: function () { return stats; },
     dpr: function () { return dpr; }
   };

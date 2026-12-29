@@ -20,9 +20,9 @@
   var RV_MAXZ  = 7;                // RainViewer gratuit : rien au-dela du zoom 7
   var EC_MAX   = 13;               // 13 images x 6 min = 72 min d historique
   var REFRESH  = 5 * 60 * 1000;    // rafraichissement automatique
-  var STEP     = 560;              // ms entre deux images de la boucle
-  var FONDU    = 400;              // ms de fondu d une image a la suivante
-  var HOLD     = 1700;             // ms d arret sur la derniere image
+  var STEP     = 400;              // ms entre deux images de la boucle (560 trouve lent, 2026-12-29)
+  var FONDU    = 280;              // ms de fondu d une image a la suivante
+  var HOLD     = 1300;             // ms d arret sur la derniere image
   var WAIT_MAX = 3500;             // ms d attente maximale du chargement
   var DELAI    = 20000;            // ms avant d abandonner un appel sortant
   var RETINA   = (window.devicePixelRatio || 1) > 1.4;
@@ -314,10 +314,34 @@
       if (aeroLayer) refreshAeroLabels();
       clearTimeout(minuteurVue);
       minuteurVue = setTimeout(function () {
-        if (!prevCouvreLaVue() && Date.now() - prevAt > 20000) chargerPrevision(true);
+        verifierPrev();
+        prechauffer();
       }, 1200);
     });
-    map.on('movestart zoomstart', function () { pruneTo(cur); });
+    map.on('movestart zoomstart', function () {
+      pruneTo(cur);
+      if (window.LISSAGE) window.LISSAGE.arreterPrechauffage();
+    });
+  }
+
+  /* La grille de prevision doit couvrir la vue. Si elle ne la couvre plus
+     (on a glisse, ou on a dezoome : bogue vu par Alexandre le 2026-12-29,
+     l image restait dans l ancien cadre), on la redemande ; au plus une
+     fois par 20 secondes, et on repasse quand le delai est ecoule. */
+  var minuteurPrev = null;
+  function verifierPrev() {
+    clearTimeout(minuteurPrev);
+    if (prevCouvreLaVue()) return;
+    var reste = 20000 - (Date.now() - prevAt);
+    if (reste <= 0) { chargerPrevision(true); return; }
+    minuteurPrev = setTimeout(verifierPrev, reste + 100);
+  }
+
+  /* Decoder d avance les images radar de la vue : la premiere passe de la
+     boucle ne s arrete plus a chaque image. */
+  function prechauffer() {
+    if (!window.LISSAGE || srcId !== 'canada' || !listeRadar.length) return;
+    window.LISSAGE.prechauffer(map, listeRadar.map(function (f) { return f.iso; }), 11);
   }
 
   /* ------------------------------------------------------------------
@@ -527,10 +551,17 @@
      redemande. Un appel pese 145 Ko, donc jamais a chaque glissement. */
   function prevCouvreLaVue() {
     if (!prev) return false;
-    var c = map.getCenter();
+    var c = map.getCenter(), b = map.getBounds();
     var mLat = (prev.lat1 - prev.lat0) * 0.25, mLon = (prev.lon1 - prev.lon0) * 0.25;
-    return c.lat > prev.lat0 + mLat && c.lat < prev.lat1 - mLat &&
-           c.lng > prev.lon0 + mLon && c.lng < prev.lon1 - mLon;
+    var centreDedans = c.lat > prev.lat0 + mLat && c.lat < prev.lat1 - mLat &&
+                       c.lng > prev.lon0 + mLon && c.lng < prev.lon1 - mLon;
+    if (!centreDedans) return false;
+    /* la grille a une taille maximale : une vue plus large qu elle n est
+       jamais couverte, on s en contente tant que le centre y est */
+    var auPlafond = (prev.lon1 - prev.lon0) >= 59 || (prev.lat1 - prev.lat0) >= 39;
+    if (auPlafond) return true;
+    return b.getSouth() >= prev.lat0 && b.getNorth() <= prev.lat1 &&
+           b.getWest() >= prev.lon0 && b.getEast() <= prev.lon1;
   }
 
   /* ------------------------------------------------------------------
@@ -716,6 +747,7 @@
       cur = -1;
       render(Math.max(0, listeRadar.length - 1));
       lastFetchOk = Date.now();
+      prechauffer();
       if (!silent) toast(SOURCES[srcId].short + ' - ' + frames.length + ' images chargées');
       setPlaying(playing);
     }).catch(function (e) {

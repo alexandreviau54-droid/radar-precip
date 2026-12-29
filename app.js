@@ -20,7 +20,8 @@
   var RV_MAXZ  = 7;                // RainViewer gratuit : rien au-dela du zoom 7
   var EC_MAX   = 13;               // 13 images x 6 min = 72 min d historique
   var REFRESH  = 5 * 60 * 1000;    // rafraichissement automatique
-  var STEP     = 420;              // ms entre deux images de la boucle
+  var STEP     = 560;              // ms entre deux images de la boucle
+  var FONDU    = 400;              // ms de fondu d une image a la suivante
   var HOLD     = 1700;             // ms d arret sur la derniere image
   var WAIT_MAX = 3500;             // ms d attente maximale du chargement
   var DELAI    = 20000;            // ms avant d abandonner un appel sortant
@@ -171,7 +172,12 @@
       className: 'radar-tiles'
     });
   }
+  /* Depuis le 2026-12-29, la tuile est redessinee par la page (lissage.js)
+     pour effacer les blocs de 1 km ; les tuiles brutes restent le secours. */
   function buildCanada(f) {
+    if (window.LISSAGE && window.LISSAGE.disponible()) {
+      return [window.LISSAGE.couche(f.iso, { pane: 'radarPane', className: 'radar-tiles' })];
+    }
     return [ecLayer('RADAR_1KM_RRAI', f.iso), ecLayer('RADAR_1KM_RSNO', f.iso)];
   }
 
@@ -452,6 +458,7 @@
 
   function render(i) {
     if (i < 0 || i >= frames.length) return;
+    annulerFondu();
     mount(i);
     for (var j = 0; j < frames.length; j++) {
       var f = frames[j];
@@ -531,6 +538,34 @@
      ------------------------------------------------------------------ */
   function schedule(ms) { clearTimeout(timer); timer = setTimeout(tick, ms); }
 
+  /* Fondu d une image a la suivante : la nouvelle monte par-dessus
+     pendant que l ancienne s efface. La courbe de la nouvelle est choisie
+     pour que, la ou les deux ont de la pluie, l opacite totale reste
+     constante : sans ca, l image « respire » a chaque pas. */
+  var fonduId = 0;
+  function annulerFondu() {
+    if (fonduId) { cancelAnimationFrame(fonduId); fonduId = 0; }
+  }
+  function fondu(a, b, ms, fin) {
+    var fa = frames[a], fb = frames[b];
+    if (!fa || !fb || !fa.layers || !fb.layers || a === b) { fin(); return; }
+    annulerFondu();
+    fb.layers.forEach(function (l) { if (l.bringToFront) l.bringToFront(); });
+    var o = Math.min(opa, 0.96), t0 = 0;
+    function pas(now) {
+      if (!t0) t0 = now;
+      var t = Math.min(1, (now - t0) / ms);
+      var oa = o * (1 - t);
+      var ob = o * t / (1 - o * (1 - t));
+      fa.layers.forEach(function (l) { l.setOpacity(oa); });
+      fb.layers.forEach(function (l) { l.setOpacity(ob); });
+      if (t < 1) { fonduId = requestAnimationFrame(pas); return; }
+      fonduId = 0;
+      fin();
+    }
+    fonduId = requestAnimationFrame(pas);
+  }
+
   function tick() {
     if (!playing || !frames.length) return;
     if (pending < 0) {
@@ -546,8 +581,14 @@
     el.btnPlay.classList.remove('is-wait');
     var i = pending;
     pending = -1;
-    render(i);
-    schedule(i === frames.length - 1 ? HOLD : STEP);
+    var pause = i === frames.length - 1 ? HOLD : STEP;
+    /* retour au debut : une coupure franche, pas un fondu a rebours */
+    if (i === 0 || cur < 0 || !ready(i)) { render(i); schedule(pause); return; }
+    mount(i + 1);                 /* la suivante charge pendant le fondu */
+    fondu(cur, i, Math.min(FONDU, pause), function () {
+      render(i);
+      schedule(Math.max(60, pause - FONDU));
+    });
   }
 
   function setPlaying(on) {
@@ -558,6 +599,8 @@
     el.icoPause.classList.toggle('is-off', !on);
     el.btnPlay.setAttribute('aria-label', on ? 'Pause' : 'Lecture');
     clearTimeout(timer);
+    annulerFondu();
+    if (cur >= 0) render(cur);
     pending = -1;
     el.btnPlay.classList.remove('is-wait');
     if (on) schedule(cur === frames.length - 1 ? HOLD : STEP);
@@ -917,6 +960,13 @@
     buildMap();
     buildAero();
     wire();
+    if (window.LISSAGE) {
+      /* un navigateur qui refuse la lecture des pixels : tuiles brutes */
+      window.LISSAGE.surPanne(function () {
+        unmountAll();
+        if (cur >= 0) render(cur);
+      });
+    }
     if (window.AVIATION) {
       window.AVIATION.init(map, {
         toast: toast,

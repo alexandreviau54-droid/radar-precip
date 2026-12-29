@@ -16,7 +16,7 @@
      ------------------------------------------------------------------ */
   /* Affichee dans le credit : pour savoir quelle version tourne sur le
      telephone, qui garde l ancienne en cache jusqu a dix minutes. */
-  var VERSION  = '29 déc. 14 h 40';
+  var VERSION  = '29 déc. 14 h 50';
   var EC_URL   = 'https://geo.weather.gc.ca/geomet';
   var RV_URL   = 'https://api.rainviewer.com/public/weather-maps.json';
   var ESRI     = 'https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/';
@@ -26,11 +26,11 @@
   /* Vitesse de la boucle, au choix dans la barre du bas (560 ms puis 400
      trouves lents par Alexandre le 2026-12-29 : il regle lui-meme). */
   var VITESSES = {
-    1: { step: 320, fondu: 220, hold: 1200 },
-    2: { step: 170, fondu: 110, hold: 900 },
-    3: { step: 100, fondu: 60,  hold: 700 }
+    1: { step: 900, fondu: 450, hold: 1600 },
+    2: { step: 560, fondu: 350, hold: 1400 },
+    3: { step: 320, fondu: 220, hold: 1200 }   // « 1x devrait etre le plus vite » : 320 ms est le plafond (14 h 29)
   };
-  var vitesse  = 1;                        // 2x trouve « un peu vite » le 29 decembre a 14 h 24
+  var vitesse  = 2;
   var STEP     = VITESSES[vitesse].step;   // ms entre deux images de la boucle
   var FONDU    = VITESSES[vitesse].fondu;  // ms de fondu d une image a la suivante
   var HOLD     = VITESSES[vitesse].hold;   // ms d arret sur la derniere image
@@ -358,10 +358,10 @@
   }
 
   function reglerVitesse(v, retenir) {
-    if (!VITESSES[v]) v = 1;
+    if (!VITESSES[v]) v = 2;
     vitesse = v;
     STEP = VITESSES[v].step; FONDU = VITESSES[v].fondu; HOLD = VITESSES[v].hold;
-    if (retenir) remember('vitesse', v);
+    if (retenir) remember('vitesse2', v);   /* cle neuve : l ancienne echelle etait inversee */
     document.querySelectorAll('.seg-b[data-vitesse]').forEach(function (b) {
       b.classList.toggle('is-on', parseInt(b.dataset.vitesse, 10) === v);
     });
@@ -1027,7 +1027,7 @@
     metOn  = recall('met', false);
     el.opacity.value = Math.round(opa * 100);
     el.btnMet.classList.toggle('is-on', metOn);
-    reglerVitesse(parseInt(recall('vitesse', 1), 10), false);
+    reglerVitesse(parseInt(recall('vitesse2', 2), 10), false);
 
     buildMap();
     buildAero();

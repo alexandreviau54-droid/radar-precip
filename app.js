@@ -14,6 +14,9 @@
   /* ------------------------------------------------------------------
      Reglages
      ------------------------------------------------------------------ */
+  /* Affichee dans le credit : pour savoir quelle version tourne sur le
+     telephone, qui garde l ancienne en cache jusqu a dix minutes. */
+  var VERSION  = '29 déc. 14 h 30';
   var EC_URL   = 'https://geo.weather.gc.ca/geomet';
   var RV_URL   = 'https://api.rainviewer.com/public/weather-maps.json';
   var ESRI     = 'https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/';
@@ -336,11 +339,13 @@
      (on a glisse, ou on a dezoome : bogue vu par Alexandre le 2026-12-29,
      l image restait dans l ancien cadre), on la redemande ; au plus une
      fois par 20 secondes, et on repasse quand le delai est ecoule. */
-  var minuteurPrev = null;
+  var minuteurPrev = null, prevEchecAt = 0;
   function verifierPrev() {
     clearTimeout(minuteurPrev);
     if (prevCouvreLaVue()) return;
-    var reste = 20000 - (Date.now() - prevAt);
+    /* une vue qui n est plus couverte se recharge tout de suite ; seul un
+       echec impose d attendre 20 s avant de reessayer (debit Open-Meteo) */
+    var reste = 20000 - (Date.now() - prevEchecAt);
     if (reste <= 0) { chargerPrevision(true); return; }
     minuteurPrev = setTimeout(verifierPrev, reste + 100);
   }
@@ -543,9 +548,18 @@
     el.scrub.max = Math.max(0, frames.length - 1);
     paintScale();
     measureDock();
-    var i = avant ? frames.indexOf(avant) : -1;
+    /* on reste sur la meme heure : l objet change quand la grille se
+       recharge, pas le moment qu il represente */
+    var i = -1;
+    if (avant) {
+      for (var k = 0; k < frames.length; k++) {
+        if (frames[k] === avant || (frames[k].kind === avant.kind &&
+            frames[k].t.getTime() === avant.t.getTime())) { i = k; break; }
+      }
+    }
     cur = i >= 0 ? i : Math.max(0, listeRadar.length - 1);
     el.scrub.value = cur;
+    render(cur);
   }
 
   function chargerPrevision(silencieux) {
@@ -560,7 +574,8 @@
       if (!silencieux) toast('Prevision : ' + framesPrev.length + ' heures a venir');
     }).catch(function (e) {
       if (!silencieux) toast('Prevision indisponible');
-      prevAt = Date.now();     /* on ne retente pas en boucle */
+      prevEchecAt = Date.now();     /* on ne retente pas en boucle */
+      verifierPrev();
     }).then(function () {
       prevEnCours = false;
     });
@@ -875,7 +890,7 @@
     if (window.AVIATION && window.AVIONS && window.AVIATION.carteActive()) {
       t += ' ' + window.AVIONS.CREDIT;
     }
-    el.credit.textContent = t;
+    el.credit.textContent = t + ' Version ' + VERSION + '.';
   }
 
   /* ------------------------------------------------------------------

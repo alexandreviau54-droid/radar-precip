@@ -379,6 +379,7 @@ window.LISSAGE = (function () {
           if (self._overlay) map.removeLayer(self._overlay);
           self._overlay = neuf;
           self._g = g;
+          self._essais = 0;
           neuf.setOpacity(self._opacite);
           if (!self._loaded) { self._loaded = true; self.fire('load'); }
         });
@@ -389,8 +390,15 @@ window.LISSAGE = (function () {
         neuf.addTo(map);
       }, function () {
         if (!self._map || gen !== self._gen) return;
-        /* rien n est arrivé : on le dit, la boucle n attendra pas pour rien */
+        /* rien n est arrivé : on le dit, la boucle n attendra pas pour rien,
+           et on réessaie trois fois, sinon l ancienne image resterait figée
+           dans son ancien cadre */
         if (!self._loaded) { self._loaded = true; self.fire('load'); }
+        self._essais = (self._essais || 0) + 1;
+        if (self._essais <= 3) {
+          clearTimeout(self._minuteur);
+          self._minuteur = setTimeout(function () { if (self._map) self._rendre(); }, 3000 * self._essais);
+        }
       });
     }
   });
